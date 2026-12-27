@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.25)
+project(tinyLLM LANGUAGES CXX)
+
+if(NOT MSVC)
+  message(FATAL_ERROR "tinyLLM currently builds with MSVC only")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Everything except main.cpp, so the tests can link against it.
+add_library(tinyllm_core STATIC
+  src/cpu_info.cpp
+)
+target_include_directories(tinyllm_core PUBLIC src)
+target_compile_options(tinyllm_core PUBLIC /W4 /permissive- /utf-8 /arch:AVX2)
+
+add_executable(tinyllm src/main.cpp)
+target_link_libraries(tinyllm PRIVATE tinyllm_core)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_subdirectory(tests)
+endif()
