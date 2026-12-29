@@ -15,6 +15,7 @@ MODELS = pathlib.Path(__file__).resolve().parent.parent / "models"
 FILES = {
     "stories15M.bin": (HF, "cd590644d963867a2b6e5a1107f51fad663c41d79c149fbecbbb1f95fa81f49a"),
     "stories15M.pt": (HF, "3da00c0fef684f3f83b457736837c46ab55e92a26662b61d6104de2d271c708d"),
+    "stories110M.bin": (HF, "515267168726a1ed1317a64a408492e6af3b67c1f71c5bd98c01d9d721803a24"),
     "stories260K/stories260K.bin": (HF, "b0a507e7ad0f626624f17112325e66691f9076d622e1d3274d103d00299f2696"),
     "stories260K/stories260K.pt": (HF, "eec953f9d0f139e894ef8996302680e64b24813c7a98425424f5c85f7cf4abb1"),
     "stories260K/tok512.bin": (HF, "037cb335abb25d1fa9e8ecae30ed2a3a8ace9302862ebcdc05d51a6bbb10c312"),

@@ -11,7 +11,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Everything except main.cpp, so the tests can link against it.
 add_library(tinyllm_core STATIC
+  src/bench.cpp
   src/cpu_info.cpp
+  src/decoder.cpp
   src/forward.cpp
   src/generate.cpp
   src/kernels.cpp
@@ -26,6 +28,12 @@ target_compile_options(tinyllm_core PUBLIC /W4 /permissive- /utf-8 /arch:AVX2)
 
 add_executable(tinyllm src/main.cpp)
 target_link_libraries(tinyllm PRIVATE tinyllm_core)
+
+# Standalone measurements; see bench/RESULTS.md.
+foreach(name memory_bandwidth token_times)
+  add_executable(${name} bench/${name}.cpp)
+  target_link_libraries(${name} PRIVATE tinyllm_core)
+endforeach()
 
 include(CTest)
 if(BUILD_TESTING)

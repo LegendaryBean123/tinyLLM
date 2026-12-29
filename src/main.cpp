@@ -16,7 +16,9 @@
 #include <system_error>
 #include <vector>
 
+#include "bench.h"
 #include "cpu_info.h"
+#include "decoder.h"
 #include "generate.h"
 #include "mmap_file.h"
 #include "model.h"
@@ -31,6 +33,7 @@ constexpr const char* kUsage =
     "       tinyllm -m model.bin                      show the model's settings\n"
     "       tinyllm -m model.bin -p \"text\" [options]  continue the text\n"
     "       tinyllm -m model.bin --perplexity file    measure perplexity on a text file\n"
+    "       tinyllm -m model.bin --bench              measure speed and memory use\n"
     "\n"
     "options:\n"
     "  -t file      tokenizer (default: tokenizer.bin in the model's folder)\n"
@@ -46,6 +49,7 @@ struct UsageError : std::runtime_error {
 struct Options {
     std::filesystem::path model, tokenizer, perplexity_file;
     std::optional<std::string> prompt;
+    bool bench = false;
     int max_new_tokens = 256;
     std::optional<std::uint64_t> seed;
     SamplerOptions sampler;
@@ -88,6 +92,8 @@ Options parse_options(int argc, wchar_t** argv) {
             o.prompt = to_utf8(value());
         } else if (name == "--perplexity") {
             o.perplexity_file = value();
+        } else if (name == "--bench") {
+            o.bench = true;
         } else if (name == "-n") {
             o.max_new_tokens = parse_number<int>(name, to_utf8(value()));
         } else if (name == "--temp") {
@@ -101,10 +107,9 @@ Options parse_options(int argc, wchar_t** argv) {
         }
     }
     if (o.max_new_tokens < 0) throw UsageError("-n must be 0 or more");
-    if (o.prompt && !o.perplexity_file.empty()) {
-        throw UsageError("use either -p or --perplexity, not both");
-    }
-    if (o.model.empty() && (o.prompt || !o.perplexity_file.empty())) {
+    const int modes = o.prompt.has_value() + !o.perplexity_file.empty() + o.bench;
+    if (modes > 1) throw UsageError("use only one of -p, --perplexity, and --bench");
+    if (o.model.empty() && modes > 0) {
         throw UsageError("-m is required");
     }
     if (o.tokenizer.empty()) o.tokenizer = o.model.parent_path() / "tokenizer.bin";
@@ -140,7 +145,8 @@ void run_prompt(const Model& model, const Tokenizer& tokenizer, Options o) {
     };
     write(tokenizer.decode(prompt));
     int previous = tokens.back();
-    generate(model, tokens, o.max_new_tokens, sampler, [&](int token) {
+    Decoder decoder(model);
+    generate(decoder, tokens, o.max_new_tokens, sampler, [&](int token) {
         write(tokenizer.decode(previous, token));
         previous = token;
     });
@@ -171,6 +177,10 @@ void run(const Options& o) {
         return;
     }
     const Model model = Model::load_llama2c(o.model);
+    if (o.bench) {
+        run_bench(model);
+        return;
+    }
     if (!o.prompt && o.perplexity_file.empty()) {
         print_model(model);
         return;

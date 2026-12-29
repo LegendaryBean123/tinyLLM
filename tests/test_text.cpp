@@ -119,23 +119,33 @@ void test_greedy(const Model& model, const Tokenizer& tokenizer, const Reference
     CHECK(matches == expected.size() - prompt.size());
 }
 
-// Runs the real generation loop. Slow without a KV cache, so only for stories260K.
+// Runs the real generation loop.
 void test_generate(const Model& model, const Tokenizer& tokenizer, const Reference& ref) {
     const std::vector<int> prompt = with_bos(tokenizer.encode(ref.prompt));
     const std::vector<int> expected(ref.greedy.begin() + static_cast<std::ptrdiff_t>(prompt.size()) - 1,
                                     ref.greedy.end());
     Sampler greedy({0.0f, 1.0f, 0});
+    Decoder decoder(model);
     std::vector<int> streamed;
     const std::vector<int> tokens =
-        generate(model, prompt, static_cast<int>(expected.size()), greedy,
+        generate(decoder, prompt, static_cast<int>(expected.size()), greedy,
                  [&](int token) { streamed.push_back(token); });
     CHECK(tokens == expected);
     CHECK(streamed == expected);
-    CHECK(generate(model, prompt, 0, greedy).empty());
+    CHECK(generate(decoder, prompt, 0, greedy).empty());
 
-    // With a full context there is room to predict exactly one more token.
-    const std::vector<int> full(static_cast<std::size_t>(model.config().max_seq_len), prompt[1]);
-    CHECK(generate(model, full, 5, greedy).size() <= 1);
+    // A context of 20 stops early: 20 tokens fit, and the last predicts one more.
+    Decoder small(model, 20);
+    CHECK(generate(small, prompt, 200, greedy) ==
+          std::vector<int>(expected.begin(), expected.begin() + (21 - static_cast<int>(prompt.size()))));
+
+    bool rejected = false;
+    try {
+        generate(small, std::vector<int>(21, prompt[1]), 1, greedy);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    CHECK(rejected);
 }
 
 void test_perplexity(const Model& model, const Tokenizer& tokenizer, const Reference& ref,

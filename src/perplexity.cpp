@@ -5,20 +5,17 @@
 #include <stdexcept>
 #include <vector>
 
-#include "forward.h"
+#include "decoder.h"
 #include "tokenizer.h"
 
 double chunk_nll(const Model& model, std::span<const int> chunk) {
     if (chunk.empty()) throw std::invalid_argument("no tokens to measure");
-    // BOS predicts the first token, and the last token predicts nothing.
-    std::vector<int> input = {Tokenizer::kBos};
-    input.insert(input.end(), chunk.begin(), chunk.end() - 1);
-    const std::vector<float> logits = forward(model, input);
-
-    const std::size_t vocab = static_cast<std::size_t>(model.config().vocab_size);
+    Decoder decoder(model, static_cast<int>(chunk.size()));
     double nll = 0;
+    int input = Tokenizer::kBos;  // predicts the first token
     for (std::size_t t = 0; t < chunk.size(); ++t) {
-        const std::span<const float> row(&logits[t * vocab], vocab);
+        const std::span<const float> row = decoder.forward(input, static_cast<int>(t));
+        input = chunk[t];
         const double max = *std::max_element(row.begin(), row.end());
         double sum = 0;
         for (const float v : row) sum += std::exp(v - max);

@@ -12,7 +12,7 @@ Do the milestones in order, and don't start one until the previous one's "Done w
 |---|---|---|
 | CPU | Core Ultra X7 358H, 16 cores, no hyperthreading | Core types run at different speeds, which affects threading (M5) |
 | SIMD | AVX2, **no AVX-512** | Write AVX2 kernels only. AVX-VNNI (fast int8 dot products) is available |
-| Memory | 32 GB LPDDR5X-9600, 128-bit | 153.6 GB/s theoretical; the CPU cores will reach less, so measure it (M4) |
+| Memory | 32 GB LPDDR5X-9600, 128-bit | 153.6 GB/s theoretical; the CPU cores reach 130.7 GB/s (measured in M4) |
 | Cache | 24 MB L2 in total, 18 MB L3 | A quantized 15M model fits in cache, so it can't demonstrate the bandwidth limit |
 | Tools | MSVC 14.51, CMake 4.5, git, Python 3.14 with numpy | PyTorch is in `.venv`; set it up with `tools/requirements.txt` |
 
@@ -119,11 +119,11 @@ The stories260K tokenizer collapses repeated spaces, but `tok512.bin` doesn't re
 
 ## M4: KV cache and benchmarking
 
-- [ ] Preallocate keys and values per layer, sized with `n_kv_heads`
-- [ ] Change the interface to `forward(token, position)`; stop cleanly when the context is full
-- [ ] `--bench` mode: prompt and generation tokens/s reported separately, median of 5 runs after a warm-up, plus peak memory (`GetProcessMemoryInfo`)
-- [ ] Small multithreaded memory-read benchmark to find the real bandwidth
-- [ ] Record the first rows in `bench/RESULTS.md`
+- [x] Preallocate keys and values per layer, sized with `n_kv_heads`
+- [x] Change the interface to `forward(token, position)`; stop cleanly when the context is full
+- [x] `--bench` mode: prompt and generation tokens/s reported separately, median of 5 runs after a warm-up, plus peak memory (`GetProcessMemoryInfo`)
+- [x] Small multithreaded memory-read benchmark to find the real bandwidth
+- [x] Record the first rows in `bench/RESULTS.md`
 
 **Done when:** logits with the cache match M2's at every position, and time per token no longer grows steeply with sequence length.
 
@@ -139,7 +139,7 @@ Make one change at a time. Each gets a test against the scalar version and a row
 
 Steps 4 and 5 speed up the prompt only. Generation handles one token at a time, so each weight is read once per token and there is nothing for blocking to reuse.
 
-**Done when:** M2 and M3 tests still pass, and fp32 generation on stories110M reaches at least 50% of `measured bandwidth / model size`, or you can show with a profile why it doesn't.
+**Done when:** M2 and M3 tests still pass, and fp32 generation on stories110M reaches at least 50% of `measured bandwidth / model size` (298 tokens/s, so at least 149), or you can show with a profile why it doesn't.
 
 ## M6: Quantization
 
@@ -181,13 +181,13 @@ RoPE trap: llama.cpp's converter reorders the Q and K weights for Llama models s
 - [ ] Measured speed against the bandwidth ceiling at each precision
 - [ ] Explanation of the gap to llama.cpp, backed by profiles
 
-Theoretical ceilings for SmolLM2-135M (134.5M parameters) at 153.6 GB/s. Recalculate with your measured bandwidth:
+Theoretical ceilings for SmolLM2-135M (134.5M parameters) at the theoretical 153.6 GB/s and the 130.7 GB/s measured in M4:
 
-| Precision | Size | Ceiling |
-|---|---|---|
-| fp32 | 538 MB | about 285 tokens/s |
-| Q8_0 | 143 MB | about 1,070 tokens/s |
-| Q4_0 | 90 MB | about 1,710 tokens/s |
+| Precision | Size | Theoretical ceiling | Measured ceiling |
+|---|---|---|---|
+| fp32 | 538 MB | about 285 tokens/s | about 243 tokens/s |
+| Q8_0 | 143 MB | about 1,070 tokens/s | about 914 tokens/s |
+| Q4_0 | 90 MB | about 1,710 tokens/s | about 1,450 tokens/s |
 
 The Q4_0 row counts the token embeddings as Q8_0, as llama.cpp writes them.
 
