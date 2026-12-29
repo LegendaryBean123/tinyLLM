@@ -84,7 +84,7 @@ bool rejects(F call) {
 }
 
 void run(const char* model_path, const char* reference_path) {
-    const Model model = Model::load_llama2c(model_path);
+    const Model model = Model::load(model_path);
     const Reference ref = read_reference(reference_path);
 
     std::map<std::string, std::vector<float>> actual;

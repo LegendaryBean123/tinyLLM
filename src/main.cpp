@@ -141,6 +141,8 @@ void print_model(const Model& model) {
     std::printf("  vocab_size:  %d\n", c.vocab_size);
     std::printf("  max_seq_len: %d\n", c.max_seq_len);
     std::printf("  output:      %s\n", c.shared_output ? "shared with embeddings" : "separate");
+    std::printf("  weights:     %s\n", type_name(model.weights().layers[0].wq.type));
+    std::printf("  embeddings:  %s\n", type_name(model.weights().token_embedding.type));
     std::printf("  file size:   %llu bytes\n",
                 static_cast<unsigned long long>(model.file_size()));
 }
@@ -190,7 +192,7 @@ void run(const Options& o) {
         std::fputs(format_cpu_report(cpu).c_str(), stdout);
         return;
     }
-    const Model model = Model::load_llama2c(o.model);
+    const Model model = Model::load(o.model);
     ThreadPool pool(o.threads);
     if (o.bench) {
         run_bench(model, pool);

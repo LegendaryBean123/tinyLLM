@@ -23,6 +23,43 @@ Peak memory includes the parts of the mapped model file that were read. Private 
 
 Steps 4 and 5 change only prompt processing, so the generation differences in those rows are noise.
 
+## Quantization (M6)
+
+Q4_0 keeps the token embeddings at Q8_0, as llama.cpp does. "Pure" makes them 4-bit too. Perplexity is on the full `models/tinystories.txt` (lower is better).
+
+| Model | Format | Size | Peak memory | Perplexity | Change |
+|---|---|---|---|---|---|
+| stories15M | fp32 | 60.8 MB | 70.3 MB | 4.8887 | |
+| stories15M | Q8_0 | 16.2 MB | 25.7 MB | 4.8920 | +0.07% |
+| stories15M | Q4_0 | 13.2 MB | 22.7 MB | 5.4023 | +10.5% |
+| stories15M | Q4_0 pure | 8.6 MB | 18.1 MB | 5.5351 | +13.2% |
+| stories110M | fp32 | 438.4 MB | 520.2 MB | 3.7753 | |
+| stories110M | Q8_0 | 116.4 MB | 198.6 MB | 3.7763 | +0.03% |
+| stories110M | Q4_0 | 74.0 MB | 156.2 MB | 3.8271 | +1.4% |
+| stories110M | Q4_0 pure | 61.7 MB | 143.9 MB | 3.8550 | +2.1% |
+
+About 75 MB of the stories110M memory is the fp32 KV cache.
+
+Speeds from `python tools/bench_models.py` with the eight model files, plugged in, 12 threads. Median of five rounds that alternate between the models; the range covers generation:
+
+| Model | Format | Prompt tokens/s | Generation tokens/s | Range | Generation vs fp32 | Share of bandwidth ceiling |
+|---|---|---|---|---|---|---|
+| stories15M | fp32 | 9,260 | 1,256 | 1,187 to 1,365 | | |
+| stories15M | Q8_0 | 9,095 | 2,291 | 2,114 to 2,733 | 1.8x | |
+| stories15M | Q4_0 | 9,260 | 2,527 | 2,441 to 2,818 | 2.0x | |
+| stories15M | Q4_0 pure | 8,927 | 2,541 | 2,335 to 3,050 | 2.0x | |
+| stories110M | fp32 | 1,629 | 202 | 198 to 207 | | 68% |
+| stories110M | Q8_0 | 1,548 | 480 | 447 to 488 | 2.4x | 43% |
+| stories110M | Q4_0 | 1,362 | 519 | 513 to 569 | 2.6x | 29% |
+| stories110M | Q4_0 pure | 1,436 | 594 | 534 to 611 | 2.9x | 28% |
+
+- The ceiling is 130.7 GB/s divided by the model size. It doesn't apply to stories15M, which mostly or entirely fits in the caches.
+- Q4_0 reads 36% fewer bytes than Q8_0 on stories110M but is only 8% faster, so memory is no longer the main limit there.
+- Prompts are no faster than fp32, because the quantized kernels have no blocked version yet.
+- fp32 is faster here than in the M5 rows above (202 against 174 tokens/s). Those were measured in a different session, so compare speeds only within one table.
+- AVX-VNNI against plain AVX2 was measured only on battery: 247 and 243 tokens/s for Q8_0, 273 and 258 for Q4_0. Both differences are within the noise.
+- On battery, fp32 fell to 118 tokens/s and measured bandwidth to 100 GB/s, so the script refuses to run unplugged.
+
 ## Profile before M5 (step 1)
 
 stories110M, scalar, one thread. Measured with timers around each kernel in a scratch copy, not with the Visual Studio profiler:

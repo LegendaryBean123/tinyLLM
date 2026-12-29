@@ -21,6 +21,9 @@ add_tinyllm_test(test_forward_15m test_forward
   ${MODELS}/stories15M.bin ${MODELS}/stories15M.ref)
 add_tinyllm_test(test_decoder_260k test_decoder ${MODELS}/stories260K/stories260K.bin 512)
 add_tinyllm_test(test_decoder_15m test_decoder ${MODELS}/stories15M.bin 64)
+add_tinyllm_test(test_decoder_15m_q8_0 test_decoder ${MODELS}/stories15M.bin 64 q8_0)
+add_tinyllm_test(test_decoder_15m_q4_0 test_decoder ${MODELS}/stories15M.bin 64 q4_0)
+add_tinyllm_test(test_quant test_quant)
 add_tinyllm_test(test_sampler test_sampler)
 add_tinyllm_test(test_threadpool test_threadpool)
 
@@ -36,3 +39,5 @@ add_tinyllm_test(test_generate_15m test_text generate ${TEXT_15M})
 # The first few chunks only, because the scalar kernels are slow.
 add_tinyllm_test(test_perplexity_260k test_text perplexity ${TEXT_260K} 0 8)
 add_tinyllm_test(test_perplexity_15m test_text perplexity ${TEXT_15M} 0 1)
+add_tinyllm_test(test_quantized_15m_q8_0 test_text q8_0 ${TEXT_15M})
+add_tinyllm_test(test_quantized_15m_q4_0 test_text q4_0 ${TEXT_15M})

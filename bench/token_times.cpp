@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        const Model model = Model::load_llama2c(argv[1]);
+        const Model model = Model::load(argv[1]);
         const int context = model.config().max_seq_len;
         const std::vector<int> tokens(static_cast<std::size_t>(context), 5);
 

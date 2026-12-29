@@ -11,10 +11,21 @@ namespace {
 using std::size_t;
 using Buffer = std::vector<float>;
 
-// Applies w[rows, cols] to each of n_tokens row vectors.
-Buffer matmul_each(const float* w, const Buffer& x, size_t n_tokens, size_t rows, size_t cols) {
-    Buffer out(n_tokens * rows);
-    for (size_t t = 0; t < n_tokens; ++t) matmul(&out[t * rows], w, &x[t * cols], rows, cols);
+// Applies w to each of n_tokens row vectors.
+Buffer matmul_each(const Matrix& w, const Buffer& x, size_t n_tokens) {
+    Buffer out(n_tokens * w.rows);
+    QuantizedInput input;
+    if (w.type != WeightType::f32) input.resize(1, w.cols);
+    for (size_t t = 0; t < n_tokens; ++t) {
+        if (w.type == WeightType::f32) {
+            matmul(&out[t * w.rows], w.f32(), &x[t * w.cols], w.rows, w.cols);
+            continue;
+        }
+        input.set(0, &x[t * w.cols]);
+        for (size_t r = 0; r < w.rows; ++r) {
+            out[t * w.rows + r] = dot_quantized(w.type, w.row(r), input, 0, w.cols);
+        }
+    }
     return out;
 }
 
@@ -42,7 +53,7 @@ std::vector<float> forward(const Model& model, std::span<const int> tokens,
     const ModelConfig& c = model.config();
     const ModelWeights& w = model.weights();
     const size_t n = tokens.size();
-    const size_t dim = c.dim, hidden = c.hidden_dim, vocab = c.vocab_size;
+    const size_t dim = c.dim;
     const size_t n_heads = c.n_heads, n_kv_heads = c.n_kv_heads;
     const size_t head_dim = c.head_dim(), kv_dim = c.kv_dim();
     const size_t heads_per_kv = n_heads / n_kv_heads;
@@ -61,22 +72,23 @@ std::vector<float> forward(const Model& model, std::span<const int> tokens,
 
     Buffer x(n * dim);
     for (size_t t = 0; t < n; ++t) {
-        std::copy_n(w.token_embedding + static_cast<size_t>(tokens[t]) * dim, dim, &x[t * dim]);
+        dequantize_row(w.token_embedding.type, &x[t * dim], w.token_embedding.row(tokens[t]), dim);
     }
     emit("embedding", x);
 
     for (size_t layer = 0; layer < static_cast<size_t>(c.n_layers); ++layer) {
+        const LayerWeights& l = w.layers[layer];
         const std::string prefix = "layers." + std::to_string(layer) + ".";
 
         // Attention: x += wo(heads(norm(x)))
-        const Buffer attn_in = rmsnorm_each(x, w.attention_norm + layer * dim, n, dim, c.norm_eps);
+        const Buffer attn_in = rmsnorm_each(x, l.attention_norm, n, dim, c.norm_eps);
         emit(prefix + "attention_norm", attn_in);
 
-        Buffer q = matmul_each(w.wq + layer * dim * dim, attn_in, n, dim, dim);
+        Buffer q = matmul_each(l.wq, attn_in, n);
         emit(prefix + "q", q);
-        Buffer k = matmul_each(w.wk + layer * kv_dim * dim, attn_in, n, kv_dim, dim);
+        Buffer k = matmul_each(l.wk, attn_in, n);
         emit(prefix + "k", k);
-        const Buffer v = matmul_each(w.wv + layer * kv_dim * dim, attn_in, n, kv_dim, dim);
+        const Buffer v = matmul_each(l.wv, attn_in, n);
         emit(prefix + "v", v);
 
         rope_each(q, n, n_heads, head_dim, c.rope_theta);
@@ -118,21 +130,21 @@ std::vector<float> forward(const Model& model, std::span<const int> tokens,
         }
         emit(prefix + "heads_out", heads_out);
 
-        const Buffer attn_out = matmul_each(w.wo + layer * dim * dim, heads_out, n, dim, dim);
+        const Buffer attn_out = matmul_each(l.wo, heads_out, n);
         emit(prefix + "attention_out", attn_out);
         add_to(x, attn_out);
         emit(prefix + "after_attention", x);
 
         // Feed-forward (SwiGLU): x += w2(silu(w1(norm(x))) * w3(norm(x)))
-        const Buffer ffn_in = rmsnorm_each(x, w.ffn_norm + layer * dim, n, dim, c.norm_eps);
+        const Buffer ffn_in = rmsnorm_each(x, l.ffn_norm, n, dim, c.norm_eps);
         emit(prefix + "ffn_norm", ffn_in);
-        Buffer gated = matmul_each(w.w1 + layer * hidden * dim, ffn_in, n, hidden, dim);
+        Buffer gated = matmul_each(l.w1, ffn_in, n);
         emit(prefix + "w1", gated);
-        const Buffer up = matmul_each(w.w3 + layer * hidden * dim, ffn_in, n, hidden, dim);
+        const Buffer up = matmul_each(l.w3, ffn_in, n);
         emit(prefix + "w3", up);
         for (size_t i = 0; i < gated.size(); ++i) gated[i] = silu(gated[i]) * up[i];
         emit(prefix + "gated", gated);
-        const Buffer ffn_out = matmul_each(w.w2 + layer * dim * hidden, gated, n, dim, hidden);
+        const Buffer ffn_out = matmul_each(l.w2, gated, n);
         emit(prefix + "ffn_out", ffn_out);
         add_to(x, ffn_out);
         emit(prefix + "output", x);
@@ -141,7 +153,7 @@ std::vector<float> forward(const Model& model, std::span<const int> tokens,
     x = rmsnorm_each(x, w.final_norm, n, dim, c.norm_eps);
     emit("final_norm", x);
     if (which == Logits::last) x.erase(x.begin(), x.end() - static_cast<std::ptrdiff_t>(dim));
-    Buffer logits = matmul_each(w.output, x, x.size() / dim, vocab, dim);
+    Buffer logits = matmul_each(w.output, x, x.size() / dim);
     emit("logits", logits);
     return logits;
 }

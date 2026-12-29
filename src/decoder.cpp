@@ -4,8 +4,10 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "cpu_info.h"
 #include "kernels.h"
 #include "kernels_avx2.h"
+#include "quant_avx2.h"
 
 namespace {
 
@@ -43,7 +45,8 @@ Decoder::Decoder(const Model& model, ThreadPool& pool, int context)
       heads_out_(batch_floats(model.config().dim)),
       gate_(batch_floats(model.config().hidden_dim)),
       up_(batch_floats(model.config().hidden_dim)),
-      logits_(model.config().vocab_size) {}
+      logits_(model.config().vocab_size),
+      vnni_(detect_cpu_features().avx_vnni) {}
 
 std::span<const float> Decoder::forward(int token, int position) {
     return prefill({&token, 1}, position);
@@ -70,15 +73,15 @@ std::span<const float> Decoder::prefill(std::span<const int> tokens, int positio
     // Only the last token's logits are needed.
     const std::size_t dim = c.dim;
     rmsnorm(normed_.data(), &x_[(n - 1) * dim], model_->weights().final_norm, 1);
-    matmul(logits_.data(), model_->weights().output, normed_.data(), 1, c.vocab_size, dim);
+    matmul(logits_.data(), model_->weights().output, normed_.data(), 1);
     return logits_;
 }
 
 void Decoder::run_layers(std::span<const int> tokens, int position) {
     const std::size_t dim = model_->config().dim;
+    const Matrix& embedding = model_->weights().token_embedding;
     for (std::size_t t = 0; t < tokens.size(); ++t) {
-        std::copy_n(model_->weights().token_embedding + static_cast<std::size_t>(tokens[t]) * dim,
-                    dim, &x_[t * dim]);
+        dequantize_row(embedding.type, &x_[t * dim], embedding.row(tokens[t]), dim);
     }
     for (int layer = 0; layer < model_->config().n_layers; ++layer) {
         attention(layer, position, tokens.size());
@@ -86,14 +89,25 @@ void Decoder::run_layers(std::span<const int> tokens, int position) {
     }
 }
 
-// out[n, rows] = x[n, cols] * transpose(w[rows, cols])
-void Decoder::matmul(float* out, const float* w, const float* x, std::size_t n, std::size_t rows,
-                     std::size_t cols) {
+// out[n, w.rows] = x[n, w.cols] * transpose(w)
+void Decoder::matmul(float* out, const Matrix& w, const float* x, std::size_t n) {
     // Several chunks per thread, so that a slow core holding the last one costs little.
     const std::size_t n_chunks = static_cast<std::size_t>(pool_->size()) * kChunksPerThread;
-    const std::size_t chunk = (rows / (n_chunks * kBlockRows) + 1) * kBlockRows;
-    pool_->parallel_for(rows, chunk, [&](std::size_t begin, std::size_t end) {
-        matmul_batch_avx2(out + begin, rows, w + begin * cols, x, n, end - begin, cols);
+    const std::size_t chunk = (w.rows / (n_chunks * kBlockRows) + 1) * kBlockRows;
+    if (w.type == WeightType::f32) {
+        pool_->parallel_for(w.rows, chunk, [&](std::size_t begin, std::size_t end) {
+            matmul_batch_avx2(out + begin, w.rows, w.f32() + begin * w.cols, x, n, end - begin,
+                              w.cols);
+        });
+        return;
+    }
+    input_.resize(n, w.cols);
+    pool_->parallel_for(n, 1, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t t = begin; t < end; ++t) input_.set_avx2(t, x + t * w.cols);
+    });
+    pool_->parallel_for(w.rows, chunk, [&](std::size_t begin, std::size_t end) {
+        matmul_quantized_avx2(out + begin, w.rows, w.type, w.row(begin), input_, n, end - begin,
+                              w.cols, vnni_);
     });
 }
 
@@ -107,7 +121,7 @@ void Decoder::rmsnorm(float* out, const float* x, const float* weight, std::size
 // x += wo(heads(norm(x)))
 void Decoder::attention(int layer, std::size_t position, std::size_t n) {
     const ModelConfig& c = model_->config();
-    const ModelWeights& w = model_->weights();
+    const LayerWeights& w = model_->weights().layers[layer];
     const std::size_t l = layer, dim = c.dim;
     const std::size_t head_dim = c.head_dim(), kv_dim = c.kv_dim();
     const std::size_t n_heads = c.n_heads, n_kv_heads = c.n_kv_heads;
@@ -118,10 +132,10 @@ void Decoder::attention(int layer, std::size_t position, std::size_t n) {
     float* new_keys = layer_keys + position * kv_dim;
     float* new_values = layer_values + position * kv_dim;
 
-    rmsnorm(normed_.data(), x_.data(), w.attention_norm + l * dim, n);
-    matmul(query_.data(), w.wq + l * dim * dim, normed_.data(), n, dim, dim);
-    matmul(new_keys, w.wk + l * kv_dim * dim, normed_.data(), n, kv_dim, dim);
-    matmul(new_values, w.wv + l * kv_dim * dim, normed_.data(), n, kv_dim, dim);
+    rmsnorm(normed_.data(), x_.data(), w.attention_norm, n);
+    matmul(query_.data(), w.wq, normed_.data(), n);
+    matmul(new_keys, w.wk, normed_.data(), n);
+    matmul(new_values, w.wv, normed_.data(), n);
 
     // Keys are stored already rotated, because their position never changes.
     for (std::size_t t = 0; t < n; ++t) {
@@ -155,22 +169,22 @@ void Decoder::attention(int layer, std::size_t position, std::size_t n) {
         }
     });
 
-    matmul(out_.data(), w.wo + l * dim * dim, heads_out_.data(), n, dim, dim);
+    matmul(out_.data(), w.wo, heads_out_.data(), n);
     for (std::size_t i = 0; i < n * dim; ++i) x_[i] += out_[i];
 }
 
 // SwiGLU: x += w2(silu(w1(norm(x))) * w3(norm(x)))
 void Decoder::feed_forward(int layer, std::size_t n) {
     const ModelConfig& c = model_->config();
-    const ModelWeights& w = model_->weights();
-    const std::size_t l = layer, dim = c.dim, hidden = c.hidden_dim;
+    const LayerWeights& w = model_->weights().layers[layer];
+    const std::size_t dim = c.dim, hidden = c.hidden_dim;
 
-    rmsnorm(normed_.data(), x_.data(), w.ffn_norm + l * dim, n);
-    matmul(gate_.data(), w.w1 + l * hidden * dim, normed_.data(), n, hidden, dim);
-    matmul(up_.data(), w.w3 + l * hidden * dim, normed_.data(), n, hidden, dim);
+    rmsnorm(normed_.data(), x_.data(), w.ffn_norm, n);
+    matmul(gate_.data(), w.w1, normed_.data(), n);
+    matmul(up_.data(), w.w3, normed_.data(), n);
     pool_->parallel_for(n * hidden, 512, [&](std::size_t begin, std::size_t end) {
         for (std::size_t i = begin; i < end; ++i) gate_[i] = silu(gate_[i]) * up_[i];
     });
-    matmul(out_.data(), w.w2 + l * dim * hidden, gate_.data(), n, dim, hidden);
+    matmul(out_.data(), w.w2, gate_.data(), n);
     for (std::size_t i = 0; i < n * dim; ++i) x_[i] += out_[i];
 }

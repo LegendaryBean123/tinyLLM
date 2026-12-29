@@ -42,8 +42,7 @@ private:
     void run_layers(std::span<const int> tokens, int position);
     void attention(int layer, std::size_t position, std::size_t n);
     void feed_forward(int layer, std::size_t n);
-    void matmul(float* out, const float* w, const float* x, std::size_t n, std::size_t rows,
-                std::size_t cols);
+    void matmul(float* out, const Matrix& w, const float* x, std::size_t n);
     void rmsnorm(float* out, const float* x, const float* weight, std::size_t n);
 
     const Model* model_;
@@ -57,4 +56,6 @@ private:
     std::vector<float> query_, heads_out_;  // [kMaxBatch, dim]
     std::vector<float> gate_, up_;          // [kMaxBatch, hidden_dim]
     std::vector<float> logits_;             // [vocab_size]
+    QuantizedInput input_;                  // for matmul with quantized weights
+    bool vnni_;
 };

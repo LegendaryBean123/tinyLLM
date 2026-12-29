@@ -6,6 +6,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -14,7 +15,10 @@
 #include "check.h"
 #include "forward.h"
 #include "generate.h"
+#include "cpu_info.h"
 #include "perplexity.h"
+#include "quant_avx2.h"
+#include "temp_file.h"
 #include "tokenizer.h"
 
 struct Encoding {
@@ -173,9 +177,76 @@ void test_perplexity(const Model& model, const Tokenizer& tokenizer, const Refer
     CHECK(std::abs(actual / expected - 1) < 1e-4);
 }
 
+// The scalar and AVX2 kernels must agree on every matrix of the real model.
+void check_matrix(const Matrix& m, std::mt19937& random, double& worst) {
+    std::normal_distribution<float> normal;
+    std::vector<float> x(m.cols), fast(m.rows);
+    for (float& v : x) v = normal(random);
+    QuantizedInput input;
+    input.resize(1, m.cols);
+    input.set(0, x.data());
+    const bool has_vnni = detect_cpu_features().avx_vnni;
+    for (const bool vnni : {false, true}) {
+        if (vnni && !has_vnni) continue;
+        matmul_quantized_avx2(fast.data(), m.rows, m.type, m.data, input, 1, m.rows, m.cols, vnni);
+        double max_diff = 0, sum = 0;
+        for (std::size_t r = 0; r < m.rows; ++r) {
+            const double expected = dot_quantized(m.type, m.row(r), input, 0, m.cols);
+            max_diff = std::max(max_diff, std::abs(fast[r] - expected));
+            sum += expected * expected;
+        }
+        worst = std::max(worst, max_diff / std::sqrt(sum / static_cast<double>(m.rows)));
+    }
+}
+
+void test_quantized(const Model& model, const Tokenizer& tokenizer, const Reference& ref,
+                    WeightType type) {
+    const TempFile file;  // outlives the model that maps it
+    quantize_model(model, file.path, type, WeightType::q8_0);
+    const Model quantized = Model::load(file.path);
+
+    std::mt19937 random(1);
+    double worst = 0;
+    check_matrix(quantized.weights().token_embedding, random, worst);
+    for (const LayerWeights& l : quantized.weights().layers) {
+        for (const Matrix* m : {&l.wq, &l.wk, &l.wv, &l.wo, &l.w1, &l.w2, &l.w3}) {
+            check_matrix(*m, random, worst);
+        }
+    }
+    std::printf("scalar and AVX2 kernels: worst error %.1e\n", worst);
+    CHECK(worst < 1e-5);
+
+    // Whole model, on real text: the same top token as the scalar code. The logits
+    // can differ by several percent (see test_decoder.cpp).
+    ThreadPool pool(4);
+    std::vector<int> tokens = with_bos(ref.greedy);
+    tokens.resize(64);
+    const std::vector<float> expected = forward(quantized, tokens);
+    const std::size_t vocab = model.config().vocab_size;
+    Decoder decoder(quantized, pool);
+    std::size_t matches = 0;
+    for (std::size_t t = 0; t < tokens.size(); ++t) {
+        const std::span<const float> logits = decoder.forward(tokens[t], static_cast<int>(t));
+        const float* row = &expected[t * vocab];
+        matches += std::max_element(logits.begin(), logits.end()) - logits.begin() ==
+                   std::max_element(row, row + vocab) - row;
+    }
+    std::printf("same top token at %zu of %zu positions\n", matches, tokens.size());
+    CHECK(matches == tokens.size());
+
+    const std::vector<int> text = tokenizer.encode(ref.encodings.back().text);
+    const std::span<const int> part = std::span(text).first(4 * kPerplexityChunk);
+    const double before = perplexity(model, pool, part);
+    const double after = perplexity(quantized, pool, part);
+    std::printf("%s perplexity on 4 chunks: %.4f, fp32 %.4f (%+.2f%%)\n", type_name(type), after,
+                before, 100 * (after / before - 1));
+    CHECK(after / before < (type == WeightType::q8_0 ? 1.01 : 1.25));
+    CHECK(after / before > 0.99);
+}
+
 int main(int argc, char** argv) {
     if (argc != 5 && argc != 7) {
-        std::fputs("usage: test_text tokenizer|greedy|generate model.bin tokenizer.bin reference\n"
+        std::fputs("usage: test_text tokenizer|greedy|generate|q8_0|q4_0 model.bin tokenizer.bin reference\n"
                    "       test_text perplexity model.bin tokenizer.bin reference first count\n",
                    stderr);
         return 2;
@@ -188,7 +259,7 @@ int main(int argc, char** argv) {
     }
     try {
         const std::string mode = argv[1];
-        const Model model = Model::load_llama2c(argv[2]);
+        const Model model = Model::load(argv[2]);
         const Tokenizer tokenizer = Tokenizer::load(argv[3], model.config().vocab_size);
         const Reference ref = read_reference(argv[4]);
         if (mode == "tokenizer") {
@@ -197,6 +268,10 @@ int main(int argc, char** argv) {
             test_greedy(model, tokenizer, ref);
         } else if (mode == "generate") {
             test_generate(model, tokenizer, ref);
+        } else if (mode == "q8_0") {
+            test_quantized(model, tokenizer, ref, WeightType::q8_0);
+        } else if (mode == "q4_0") {
+            test_quantized(model, tokenizer, ref, WeightType::q4_0);
         } else if (mode == "perplexity" && argc == 7) {
             test_perplexity(model, tokenizer, ref, std::stoul(argv[5]), std::stoul(argv[6]));
         } else {

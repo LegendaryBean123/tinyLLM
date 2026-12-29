@@ -152,13 +152,19 @@ Use the GGUF block layouts from the start so M7 can reuse the kernels:
 | Q8_0 | fp16 scale + 32 int8 = 34 bytes | 3.76x |
 | Q4_0 | fp16 scale + 16 bytes = 18 bytes | 7.1x |
 
-- [ ] Offline `quantize` tool that writes a new file, so peak memory reflects the small model
-- [ ] Scalar Q8_0 matmul: quantize the input vector to int8, take integer dot products per block, then scale. Norms stay fp32
-- [ ] AVX2 version, plus AVX-VNNI (M0 confirmed this CPU has it). The VNNI instruction needs unsigned x signed inputs, so move the signs from one operand to the other
-- [ ] The same for Q4_0: unpack 4-bit values to int8, then reuse the int8 dot product
-- [ ] Table of size, peak memory, perplexity, and both speeds for fp32, Q8_0, and Q4_0
+- [x] Offline `quantize` tool that writes a new file, so peak memory reflects the small model
+- [x] Scalar Q8_0 matmul: quantize the input vector to int8, take integer dot products per block, then scale. Norms stay fp32
+- [x] AVX2 version, plus AVX-VNNI (M0 confirmed this CPU has it). The VNNI instruction needs unsigned x signed inputs, so move the signs from one operand to the other
+- [x] The same for Q4_0: unpack 4-bit values to int8, then reuse the int8 dot product
+- [x] Table of size, peak memory, perplexity, and both speeds for fp32, Q8_0, and Q4_0
 
 Use stories15M and stories110M here. stories260K stays fp32 because its hidden size (172) isn't a multiple of 32.
+
+Results, full text: Q8_0 perplexity is +0.07% on stories15M and +0.03% on stories110M. Q4_0 is +10.5% and +1.4%. Quantized files match llama.cpp's Python implementation byte for byte (`tools/check_quantized.py`).
+
+Whole-model logits can't test the quantized kernels: a change of one part in a million flips int8 roundings, and that grows to several percent. So the kernels are compared matrix by matrix, on identical inputs.
+
+Generation on stories110M: 202 tokens/s at fp32, 480 at Q8_0, 519 at Q4_0. Prompts are no faster than fp32, because the quantized kernels have no blocked version.
 
 **Done when:** SIMD and scalar integer sums are identical, Q8_0 perplexity is within about 1% of fp32, and the Q4_0 loss is measured and reported.
 

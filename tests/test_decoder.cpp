@@ -1,6 +1,12 @@
 // The decoder must agree with the simple forward(). The KV cache alone gave
 // identical logits (checked in M4), but the fast kernels add numbers in a different
 // order, so the results now differ by rounding.
+//
+// Quantized models can't be compared with forward() this way: a difference of one
+// part in a million can flip an int8 rounding, and that grows from layer to layer.
+// But their kernels do the same arithmetic for any batch and any thread count, so
+// here every way of splitting the work must give identical logits. test_text checks
+// the quantized kernels and the overall quality.
 #include <algorithm>
 #include <cmath>
 #include <exception>
@@ -12,6 +18,7 @@
 #include "check.h"
 #include "decoder.h"
 #include "forward.h"
+#include "temp_file.h"
 
 template <typename F>
 bool rejects(F call) {
@@ -23,13 +30,32 @@ bool rejects(F call) {
     return false;
 }
 
-void run(const Model& model, int n, int n_threads) {
-    const std::size_t vocab = model.config().vocab_size;
+std::vector<int> make_tokens(const Model& model, int n) {
     std::vector<int> tokens = {1};
     while (static_cast<int>(tokens.size()) < n) {
-        tokens.push_back(static_cast<int>((tokens.size() * 7919 + 5) % vocab));
+        tokens.push_back(
+            static_cast<int>((tokens.size() * 7919 + 5) % std::size_t(model.config().vocab_size)));
     }
-    const std::vector<float> expected = forward(model, tokens);
+    return tokens;
+}
+
+// The logits at every position, from one token at a time on one thread.
+std::vector<float> one_at_a_time(const Model& model, const std::vector<int>& tokens) {
+    ThreadPool pool(1);
+    Decoder decoder(model, pool);
+    std::vector<float> all;
+    for (int i = 0; i < static_cast<int>(tokens.size()); ++i) {
+        const std::span<const float> logits = decoder.forward(tokens[i], i);
+        all.insert(all.end(), logits.begin(), logits.end());
+    }
+    return all;
+}
+
+// `expected` holds the logits at every position; errors may be up to `limit`.
+void run(const Model& model, const std::vector<int>& tokens, const std::vector<float>& expected,
+         int n_threads, double limit) {
+    const int n = static_cast<int>(tokens.size());
+    const std::size_t vocab = model.config().vocab_size;
     double worst = 0;
     const auto same = [&](std::span<const float> logits, int position) {
         if (logits.size() != vocab) return false;
@@ -43,7 +69,7 @@ void run(const Model& model, int n, int n_threads) {
         }
         const double error = max_diff / std::sqrt(sum / double(vocab));
         worst = std::max(worst, error);
-        return error < 1e-4;  // ten times stricter than M2's limit against PyTorch
+        return error <= limit;
     };
 
     ThreadPool pool(n_threads);
@@ -94,8 +120,9 @@ void run(const Model& model, int n, int n_threads) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        std::fputs("usage: test_decoder model.bin n_tokens\n", stderr);
+    const std::string type = argc == 4 ? argv[3] : "f32";
+    if ((argc != 3 && argc != 4) || (type != "f32" && type != "q8_0" && type != "q4_0")) {
+        std::fputs("usage: test_decoder model.bin n_tokens [q8_0|q4_0]\n", stderr);
         return 2;
     }
     if (!std::filesystem::exists(argv[1])) {
@@ -103,8 +130,22 @@ int main(int argc, char** argv) {
         return 77;
     }
     try {
-        const Model model = Model::load_llama2c(argv[1]);
-        for (const int n_threads : {1, 3, 8}) run(model, std::stoi(argv[2]), n_threads);
+        const int n = std::stoi(argv[2]);
+        const TempFile file;  // outlives the model that maps it
+        const Model model = Model::load(argv[1]);
+        if (type == "f32") {
+            // Ten times stricter than M2's limit against PyTorch.
+            const std::vector<int> tokens = make_tokens(model, n);
+            const std::vector<float> expected = forward(model, tokens);
+            for (const int n_threads : {1, 3, 8}) run(model, tokens, expected, n_threads, 1e-4);
+        } else {
+            quantize_model(model, file.path,
+                           type == "q8_0" ? WeightType::q8_0 : WeightType::q4_0, WeightType::q8_0);
+            const Model quantized = Model::load(file.path);
+            const std::vector<int> tokens = make_tokens(quantized, n);
+            const std::vector<float> expected = one_at_a_time(quantized, tokens);
+            for (const int n_threads : {1, 3, 8}) run(quantized, tokens, expected, n_threads, 0);
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "unexpected exception: %s\n", e.what());
         return 1;

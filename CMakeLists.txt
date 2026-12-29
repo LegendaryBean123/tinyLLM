@@ -21,6 +21,8 @@ add_library(tinyllm_core STATIC
   src/mmap_file.cpp
   src/model.cpp
   src/perplexity.cpp
+  src/quant.cpp
+  src/quant_avx2.cpp
   src/sampler.cpp
   src/threadpool.cpp
   src/tokenizer.cpp
@@ -30,6 +32,9 @@ target_compile_options(tinyllm_core PUBLIC /W4 /permissive- /utf-8 /arch:AVX2)
 
 add_executable(tinyllm src/main.cpp)
 target_link_libraries(tinyllm PRIVATE tinyllm_core)
+
+add_executable(quantize src/quantize_main.cpp)
+target_link_libraries(quantize PRIVATE tinyllm_core)
 
 # Standalone measurements; see bench/RESULTS.md.
 foreach(name memory_bandwidth token_times)

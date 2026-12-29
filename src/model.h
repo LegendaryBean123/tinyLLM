@@ -2,8 +2,10 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <vector>
 
 #include "mmap_file.h"
+#include "quant.h"
 
 struct ModelConfig {
     int dim = 0;
@@ -15,7 +17,7 @@ struct ModelConfig {
     int max_seq_len = 0;
     bool shared_output = true;  // the output matrix is the token embeddings
 
-    // Not stored in llama2.c files; these are what its models use.
+    // Not stored in the file; these are what the stories models use.
     float rope_theta = 10000.0f;
     float norm_eps = 1e-5f;
 
@@ -23,21 +25,33 @@ struct ModelConfig {
     int kv_dim() const { return head_dim() * n_kv_heads; }
 };
 
-// Pointers into the mapped file. Matrices are row-major, [rows, columns].
-// Per-layer tensors hold all layers back to back.
+// A row-major weight matrix inside the mapped file. Each matrix has its own type.
+struct Matrix {
+    const std::byte* data = nullptr;
+    WeightType type = WeightType::f32;
+    std::size_t rows = 0, cols = 0;
+
+    const std::byte* row(std::size_t r) const { return data + r * row_bytes(type, cols); }
+    const float* f32() const { return reinterpret_cast<const float*>(data); }  // if fp32
+};
+
+struct LayerWeights {
+    const float* attention_norm = nullptr;  // [dim]
+    Matrix wq;                              // [dim, dim]
+    Matrix wk;                              // [kv_dim, dim]
+    Matrix wv;                              // [kv_dim, dim]
+    Matrix wo;                              // [dim, dim]
+    const float* ffn_norm = nullptr;        // [dim]
+    Matrix w1;                              // [hidden_dim, dim]
+    Matrix w2;                              // [dim, hidden_dim]
+    Matrix w3;                              // [hidden_dim, dim]
+};
+
 struct ModelWeights {
-    const float* token_embedding = nullptr;  // [vocab_size, dim]
-    const float* attention_norm = nullptr;   // [n_layers, dim]
-    const float* wq = nullptr;               // [n_layers, dim, dim]
-    const float* wk = nullptr;               // [n_layers, kv_dim, dim]
-    const float* wv = nullptr;               // [n_layers, kv_dim, dim]
-    const float* wo = nullptr;               // [n_layers, dim, dim]
-    const float* ffn_norm = nullptr;         // [n_layers, dim]
-    const float* w1 = nullptr;               // [n_layers, hidden_dim, dim]
-    const float* w2 = nullptr;               // [n_layers, dim, hidden_dim]
-    const float* w3 = nullptr;               // [n_layers, hidden_dim, dim]
-    const float* final_norm = nullptr;       // [dim]
-    const float* output = nullptr;           // [vocab_size, dim]
+    Matrix token_embedding;  // [vocab_size, dim]
+    std::vector<LayerWeights> layers;
+    const float* final_norm = nullptr;  // [dim]
+    Matrix output;                      // [vocab_size, dim]
 };
 
 // The exact size in bytes of a llama2.c file with this (valid) config.
@@ -45,18 +59,25 @@ std::uint64_t llama2c_file_size(const ModelConfig& config);
 
 class Model {
 public:
-    // Loads a llama2.c .bin file without copying the weights. Throws
-    // std::runtime_error if the header is invalid or the size doesn't match it.
-    static Model load_llama2c(const std::filesystem::path& path);
+    // Loads a llama2.c .bin file or one written by quantize_model, without copying
+    // the weights. Throws std::runtime_error if the header is invalid or the size
+    // doesn't match it.
+    static Model load(const std::filesystem::path& path);
 
     const ModelConfig& config() const { return config_; }
     const ModelWeights& weights() const { return weights_; }
     std::uint64_t file_size() const { return file_.size(); }
 
 private:
-    Model(MmapFile file, const ModelConfig& config, const ModelWeights& weights);
+    Model(MmapFile file, const ModelConfig& config, ModelWeights weights);
 
     MmapFile file_;
     ModelConfig config_;
     ModelWeights weights_;
 };
+
+// Writes a quantized copy of an fp32 model. Norms stay fp32. `embedding_type` is for
+// the token embeddings and the output matrix. Throws std::runtime_error if the model
+// is already quantized, if a row isn't a multiple of 32 long, or if writing fails.
+void quantize_model(const Model& model, const std::filesystem::path& path, WeightType type,
+                    WeightType embedding_type);
