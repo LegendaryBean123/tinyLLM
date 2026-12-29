@@ -69,10 +69,10 @@ Keep the scalar kernels permanently. They are what the fast ones are tested agai
 
 ## M1: Load weights
 
-- [ ] `MmapFile`: `CreateFileMapping` / `MapViewOfFile`, unmapped in the destructor
-- [ ] Parse the header, seven int32 values: `dim, hidden_dim, n_layers, n_heads, n_kv_heads, vocab_size, max_seq_len`. A negative `vocab_size` means the output matrix is stored separately
-- [ ] Point into the mapping without copying, in this order: token embeddings; attention norms; wq; wk; wv; wo; FFN norms; w1; w2; w3; final norm; two unused RoPE tables; output matrix if separate. Each per-layer item is stored for all layers together
-- [ ] Reject truncated files and nonsensical headers
+- [x] `MmapFile`: `CreateFileMapping` / `MapViewOfFile`, unmapped in the destructor
+- [x] Parse the header, seven int32 values: `dim, hidden_dim, n_layers, n_heads, n_kv_heads, vocab_size, max_seq_len`. A negative `vocab_size` means the output matrix is stored separately
+- [x] Point into the mapping without copying, in this order: token embeddings; attention norms; wq; wk; wv; wo; FFN norms; w1; w2; w3; final norm; two unused RoPE tables; output matrix if separate. Each per-layer item is stored for all layers together
+- [x] Reject truncated files and nonsensical headers
 
 **Done when:**
 - The computed size equals the file size exactly: 60,816,028 bytes for stories15M

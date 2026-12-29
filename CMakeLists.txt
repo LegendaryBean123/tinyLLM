@@ -12,6 +12,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Everything except main.cpp, so the tests can link against it.
 add_library(tinyllm_core STATIC
   src/cpu_info.cpp
+  src/mmap_file.cpp
+  src/model.cpp
 )
 target_include_directories(tinyllm_core PUBLIC src)
 target_compile_options(tinyllm_core PUBLIC /W4 /permissive- /utf-8 /arch:AVX2)
