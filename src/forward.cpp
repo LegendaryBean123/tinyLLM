@@ -38,7 +38,7 @@ void add_to(Buffer& x, const Buffer& y) {
 }  // namespace
 
 std::vector<float> forward(const Model& model, std::span<const int> tokens,
-                           const StepObserver& observe) {
+                           Logits which, const StepObserver& observe) {
     const ModelConfig& c = model.config();
     const ModelWeights& w = model.weights();
     const size_t n = tokens.size();
@@ -140,7 +140,8 @@ std::vector<float> forward(const Model& model, std::span<const int> tokens,
 
     x = rmsnorm_each(x, w.final_norm, n, dim, c.norm_eps);
     emit("final_norm", x);
-    Buffer logits = matmul_each(w.output, x, n, vocab, dim);
+    if (which == Logits::last) x.erase(x.begin(), x.end() - static_cast<std::ptrdiff_t>(dim));
+    Buffer logits = matmul_each(w.output, x, x.size() / dim, vocab, dim);
     emit("logits", logits);
     return logits;
 }

@@ -13,9 +13,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(tinyllm_core STATIC
   src/cpu_info.cpp
   src/forward.cpp
+  src/generate.cpp
   src/kernels.cpp
   src/mmap_file.cpp
   src/model.cpp
+  src/perplexity.cpp
+  src/sampler.cpp
+  src/tokenizer.cpp
 )
 target_include_directories(tinyllm_core PUBLIC src)
 target_compile_options(tinyllm_core PUBLIC /W4 /permissive- /utf-8 /arch:AVX2)

@@ -33,6 +33,8 @@ Tokenizer files:
 
 The `.bin` files are for tinyLLM; the `.model` files are for the Python reference tokenizer.
 
+`tools/download_models.py` downloads all of these and checks their hashes. Then `tools/dump_reference.py` and `tools/dump_text_reference.py` create the reference files the tests need.
+
 ## Code layout
 
 ```
@@ -99,15 +101,19 @@ Likely bugs:
 
 ## M3: Generation
 
-- [ ] Add `sentencepiece` to the virtual environment as the reference tokenizer
-- [ ] Load `tokenizer.bin`: max token length, then a score, a length, and bytes per token
-- [ ] Encode: add BOS and a leading space, split into characters with byte fallback, then repeatedly merge the best-scoring pair
-- [ ] Decode, including raw-byte tokens such as `<0x0A>`
-- [ ] Sampler: greedy, temperature, top-p, with a fixed seed option
-- [ ] Command line: `tinyllm -m model.bin -p "Once upon a time" -n 200 --temp 0.8 --top-p 0.9 --seed 1`
-- [ ] `--perplexity file.txt` mode. M6 depends on it, and it's another correctness check now
-  - Pick one text file and keep it for every measurement in M3 and M6
+- [x] Add `sentencepiece` to the virtual environment as the reference tokenizer
+- [x] Load `tokenizer.bin`: max token length, then a score, a length, and bytes per token
+- [x] Encode: add BOS and a leading space, split into characters with byte fallback, then repeatedly merge the best-scoring pair
+- [x] Decode, including raw-byte tokens such as `<0x0A>`
+- [x] Sampler: greedy, temperature, top-p, with a fixed seed option
+- [x] Command line: `tinyllm -m model.bin -p "Once upon a time" -n 200 --temp 0.8 --top-p 0.9 --seed 1`
+- [x] `--perplexity file.txt` mode. M6 depends on it, and it's another correctness check now
+  - Use `models/tinystories.txt` for every measurement in M3 and M6. `tools/download_models.py` creates it: 32 KB of whole stories from the TinyStories validation set
   - Split its tokens into non-overlapping chunks of 255, put BOS in front of each, and average the loss over all predicted tokens. Use the same chunks for every model: 256 positions is the most stories15M can handle
+
+fp32 baseline on that text: 4.8887 for stories15M, 5.1424 for stories260K.
+
+The stories260K tokenizer collapses repeated spaces, but `tok512.bin` doesn't record that. tinyLLM keeps them, as the main tokenizer does, so the stories260K comparison leaves those strings out.
 
 **Done when:** token IDs match the reference tokenizer on about 20 strings (include emoji, accents, repeated spaces, and an empty string), greedy output matches llama2.c for 200 tokens, and perplexity matches PyTorch to 3 significant figures.
 

@@ -1,11 +1,115 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+
+#include <charconv>
+#include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <exception>
+#include <filesystem>
+#include <optional>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <vector>
 
 #include "cpu_info.h"
+#include "generate.h"
+#include "mmap_file.h"
 #include "model.h"
+#include "perplexity.h"
+#include "sampler.h"
+#include "tokenizer.h"
 
 namespace {
+
+constexpr const char* kUsage =
+    "usage: tinyllm                                   show CPU features\n"
+    "       tinyllm -m model.bin                      show the model's settings\n"
+    "       tinyllm -m model.bin -p \"text\" [options]  continue the text\n"
+    "       tinyllm -m model.bin --perplexity file    measure perplexity on a text file\n"
+    "\n"
+    "options:\n"
+    "  -t file      tokenizer (default: tokenizer.bin in the model's folder)\n"
+    "  -n count     most tokens to generate (default 256)\n"
+    "  --temp x     randomness; 0 always picks the likeliest token (default 0.8)\n"
+    "  --top-p x    sample from the likeliest tokens adding up to x (default 0.9)\n"
+    "  --seed n     repeat the same random choices (default: different each time)\n";
+
+struct UsageError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct Options {
+    std::filesystem::path model, tokenizer, perplexity_file;
+    std::optional<std::string> prompt;
+    int max_new_tokens = 256;
+    std::optional<std::uint64_t> seed;
+    SamplerOptions sampler;
+};
+
+std::string to_utf8(const std::wstring& s) {
+    if (s.empty()) return "";
+    const int length = static_cast<int>(s.size());
+    std::string out(WideCharToMultiByte(CP_UTF8, 0, s.data(), length, nullptr, 0, nullptr, nullptr),
+                    '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.data(), length, out.data(), static_cast<int>(out.size()),
+                        nullptr, nullptr);
+    return out;
+}
+
+template <typename T>
+T parse_number(const std::string& option, const std::string& text) {
+    T value{};
+    const char* end = text.data() + text.size();
+    const auto [stop, error] = std::from_chars(text.data(), end, value);
+    if (error != std::errc{} || stop != end) {
+        throw UsageError("invalid number for " + option + ": '" + text + "'");
+    }
+    return value;
+}
+
+Options parse_options(int argc, wchar_t** argv) {
+    Options o;
+    for (int i = 1; i < argc; ++i) {
+        const std::string name = to_utf8(argv[i]);
+        const auto value = [&] {
+            if (i + 1 >= argc) throw UsageError(name + " needs a value");
+            return std::wstring(argv[++i]);
+        };
+        if (name == "-m") {
+            o.model = value();
+        } else if (name == "-t") {
+            o.tokenizer = value();
+        } else if (name == "-p") {
+            o.prompt = to_utf8(value());
+        } else if (name == "--perplexity") {
+            o.perplexity_file = value();
+        } else if (name == "-n") {
+            o.max_new_tokens = parse_number<int>(name, to_utf8(value()));
+        } else if (name == "--temp") {
+            o.sampler.temperature = parse_number<float>(name, to_utf8(value()));
+        } else if (name == "--top-p") {
+            o.sampler.top_p = parse_number<float>(name, to_utf8(value()));
+        } else if (name == "--seed") {
+            o.seed = parse_number<std::uint64_t>(name, to_utf8(value()));
+        } else {
+            throw UsageError("unknown option '" + name + "'");
+        }
+    }
+    if (o.max_new_tokens < 0) throw UsageError("-n must be 0 or more");
+    if (o.prompt && !o.perplexity_file.empty()) {
+        throw UsageError("use either -p or --perplexity, not both");
+    }
+    if (o.model.empty() && (o.prompt || !o.perplexity_file.empty())) {
+        throw UsageError("-m is required");
+    }
+    if (o.tokenizer.empty()) o.tokenizer = o.model.parent_path() / "tokenizer.bin";
+    return o;
+}
 
 void print_model(const Model& model) {
     const ModelConfig& c = model.config();
@@ -22,26 +126,74 @@ void print_model(const Model& model) {
                 static_cast<unsigned long long>(model.file_size()));
 }
 
+void run_prompt(const Model& model, const Tokenizer& tokenizer, Options o) {
+    o.sampler.seed = o.seed ? *o.seed : std::random_device{}();
+    Sampler sampler(o.sampler);
+    std::vector<int> tokens = {Tokenizer::kBos};
+    const std::vector<int> prompt = tokenizer.encode(*o.prompt);
+    tokens.insert(tokens.end(), prompt.begin(), prompt.end());
+
+    // Written straight away, so the text appears as it is generated.
+    const auto write = [](const std::string& text) {
+        std::fwrite(text.data(), 1, text.size(), stdout);
+        std::fflush(stdout);
+    };
+    write(tokenizer.decode(prompt));
+    int previous = tokens.back();
+    generate(model, tokens, o.max_new_tokens, sampler, [&](int token) {
+        write(tokenizer.decode(previous, token));
+        previous = token;
+    });
+    write("\n");
+    if (!o.seed && o.sampler.temperature > 0) {
+        std::fprintf(stderr, "seed: %llu\n", static_cast<unsigned long long>(o.sampler.seed));
+    }
+}
+
+void run_perplexity(const Model& model, const Tokenizer& tokenizer, const Options& o) {
+    const MmapFile file(o.perplexity_file);
+    const std::vector<int> tokens =
+        tokenizer.encode({reinterpret_cast<const char*>(file.data()), file.size()});
+    const double result =
+        perplexity(model, tokens, [](std::size_t done, std::size_t total, double so_far) {
+            std::fprintf(stderr, "chunk %zu of %zu: %.4f\n", done, total, so_far);
+        });
+    std::printf("perplexity: %.4f (%zu tokens)\n", result, tokens.size());
+}
+
+void run(const Options& o) {
+    const CpuFeatures cpu = detect_cpu_features();
+    if (!cpu.avx2 || !cpu.fma || !cpu.f16c) {
+        throw std::runtime_error("tinyLLM needs AVX2, FMA, and F16C");
+    }
+    if (o.model.empty()) {
+        std::fputs(format_cpu_report(cpu).c_str(), stdout);
+        return;
+    }
+    const Model model = Model::load_llama2c(o.model);
+    if (!o.prompt && o.perplexity_file.empty()) {
+        print_model(model);
+        return;
+    }
+    const Tokenizer tokenizer = Tokenizer::load(o.tokenizer, model.config().vocab_size);
+    if (o.prompt) {
+        run_prompt(model, tokenizer, o);
+    } else {
+        run_perplexity(model, tokenizer, o);
+    }
+}
+
 }  // namespace
 
-int main(int argc, char** argv) {
-    const char* model_path = nullptr;
-    if (argc == 3 && std::strcmp(argv[1], "-m") == 0) {
-        model_path = argv[2];
-    } else if (argc != 1) {
-        std::fputs("usage: tinyllm [-m model.bin]\n", stderr);
-        return 2;
-    }
-
-    const CpuFeatures cpu = detect_cpu_features();
-    std::fputs(format_cpu_report(cpu).c_str(), stdout);
-    if (!cpu.avx2 || !cpu.fma || !cpu.f16c) {
-        std::fputs("error: tinyLLM needs AVX2, FMA, and F16C\n", stderr);
-        return 1;
-    }
-
+// Wide arguments, so that prompts and paths can hold any character.
+int wmain(int argc, wchar_t** argv) {
+    SetConsoleOutputCP(CP_UTF8);
+    _setmode(_fileno(stdout), _O_BINARY);  // write the model's bytes unchanged
     try {
-        if (model_path != nullptr) print_model(Model::load_llama2c(model_path));
+        run(parse_options(argc, argv));
+    } catch (const UsageError& e) {
+        std::fprintf(stderr, "error: %s\n\n%s", e.what(), kUsage);
+        return 2;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;

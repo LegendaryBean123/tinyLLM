@@ -19,3 +19,16 @@ add_tinyllm_test(test_forward_260k test_forward
   ${MODELS}/stories260K/stories260K.bin ${MODELS}/stories260K/stories260K.ref)
 add_tinyllm_test(test_forward_15m test_forward
   ${MODELS}/stories15M.bin ${MODELS}/stories15M.ref)
+add_tinyllm_test(test_sampler test_sampler)
+
+set(TEXT_260K ${MODELS}/stories260K/stories260K.bin ${MODELS}/stories260K/tok512.bin
+  ${MODELS}/stories260K/stories260K.text.ref)
+set(TEXT_15M ${MODELS}/stories15M.bin ${MODELS}/tokenizer.bin ${MODELS}/stories15M.text.ref)
+add_tinyllm_test(test_tokenizer_260k test_text tokenizer ${TEXT_260K})
+add_tinyllm_test(test_tokenizer_15m test_text tokenizer ${TEXT_15M})
+add_tinyllm_test(test_greedy_260k test_text greedy ${TEXT_260K})
+add_tinyllm_test(test_greedy_15m test_text greedy ${TEXT_15M})
+add_tinyllm_test(test_generate_260k test_text generate ${TEXT_260K})
+# The first few chunks only, because the scalar kernels are slow.
+add_tinyllm_test(test_perplexity_260k test_text perplexity ${TEXT_260K} 0 8)
+add_tinyllm_test(test_perplexity_15m test_text perplexity ${TEXT_15M} 0 1)

@@ -1,0 +1,14 @@
+#pragma once
+
+#include <functional>
+#include <span>
+#include <vector>
+
+#include "model.h"
+#include "sampler.h"
+
+// Continues `prompt`, which must start with BOS. Calls on_token for each new
+// token and returns them all. Stops after max_new_tokens, when the model emits
+// BOS or EOS (which isn't returned), or when the context is full.
+std::vector<int> generate(const Model& model, std::span<const int> prompt, int max_new_tokens,
+                          Sampler& sampler, const std::function<void(int)>& on_token = {});

@@ -89,8 +89,8 @@ void run(const char* model_path, const char* reference_path) {
 
     std::map<std::string, std::vector<float>> actual;
     for (const Step& step : ref.steps) actual[step.name];
-    const std::vector<float> logits =
-        forward(model, ref.tokens, [&](const std::string& name, std::span<const float> values) {
+    const std::vector<float> logits = forward(
+        model, ref.tokens, Logits::all, [&](const std::string& name, std::span<const float> values) {
             const auto it = actual.find(name);
             if (it != actual.end()) it->second.assign(values.begin(), values.end());
         });
@@ -126,6 +126,11 @@ void run(const char* model_path, const char* reference_path) {
         std::printf("top token matches at %zu of %zu positions\n", matches, ref.tokens.size());
         CHECK(matches == ref.tokens.size());
     }
+
+    const std::vector<int> short_input(ref.tokens.begin(), ref.tokens.begin() + 8);
+    const std::vector<float> last = forward(model, short_input, Logits::last);
+    const std::vector<float> all = forward(model, short_input);
+    CHECK(std::vector<float>(all.end() - model.config().vocab_size, all.end()) == last);
 
     const std::vector<int> too_long(static_cast<std::size_t>(model.config().max_seq_len) + 1, 1);
     CHECK(rejects([&] { forward(model, too_long); }));
