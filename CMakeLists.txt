@@ -17,10 +17,12 @@ add_library(tinyllm_core STATIC
   src/forward.cpp
   src/generate.cpp
   src/kernels.cpp
+  src/kernels_avx2.cpp
   src/mmap_file.cpp
   src/model.cpp
   src/perplexity.cpp
   src/sampler.cpp
+  src/threadpool.cpp
   src/tokenizer.cpp
 )
 target_include_directories(tinyllm_core PUBLIC src)

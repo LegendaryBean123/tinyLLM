@@ -125,7 +125,8 @@ void test_generate(const Model& model, const Tokenizer& tokenizer, const Referen
     const std::vector<int> expected(ref.greedy.begin() + static_cast<std::ptrdiff_t>(prompt.size()) - 1,
                                     ref.greedy.end());
     Sampler greedy({0.0f, 1.0f, 0});
-    Decoder decoder(model);
+    ThreadPool pool(4);
+    Decoder decoder(model, pool);
     std::vector<int> streamed;
     const std::vector<int> tokens =
         generate(decoder, prompt, static_cast<int>(expected.size()), greedy,
@@ -135,7 +136,7 @@ void test_generate(const Model& model, const Tokenizer& tokenizer, const Referen
     CHECK(generate(decoder, prompt, 0, greedy).empty());
 
     // A context of 20 stops early: 20 tokens fit, and the last predicts one more.
-    Decoder small(model, 20);
+    Decoder small(model, pool, 20);
     CHECK(generate(small, prompt, 200, greedy) ==
           std::vector<int>(expected.begin(), expected.begin() + (21 - static_cast<int>(prompt.size()))));
 
@@ -164,8 +165,9 @@ void test_perplexity(const Model& model, const Tokenizer& tokenizer, const Refer
     }
     CHECK(n == end_token - begin_token);
     const double expected = std::exp(expected_nll / static_cast<double>(n));
+    ThreadPool pool(4);
     const double actual =
-        perplexity(model, std::span(tokens).subspan(begin_token, end_token - begin_token));
+        perplexity(model, pool, std::span(tokens).subspan(begin_token, end_token - begin_token));
     std::printf("chunks %zu to %zu: perplexity %.6f, expected %.6f\n", first, end - 1, actual,
                 expected);
     CHECK(std::abs(actual / expected - 1) < 1e-4);

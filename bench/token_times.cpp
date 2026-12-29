@@ -28,7 +28,8 @@ int main(int argc, char** argv) {
         const std::vector<int> tokens(static_cast<std::size_t>(context), 5);
 
         // The fastest of three passes at each position, to filter out interruptions.
-        Decoder decoder(model);
+        ThreadPool pool(1);
+        Decoder decoder(model, pool);
         std::vector<double> cached(tokens.size(), 1e9);
         for (int pass = 0; pass < 3; ++pass) {
             for (int i = 0; i < context; ++i) {

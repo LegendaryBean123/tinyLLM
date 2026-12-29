@@ -16,13 +16,8 @@ std::vector<int> generate(Decoder& decoder, std::span<const int> prompt, int max
     std::vector<int> generated;
     if (max_new_tokens <= 0) return generated;
 
-    // Only the last prompt token's logits are needed.
-    int position = 0;
-    std::span<const float> logits;
-    for (const int token : prompt) {
-        const bool last = static_cast<std::size_t>(position) + 1 == prompt.size();
-        logits = decoder.forward(token, position++, last);
-    }
+    std::span<const float> logits = decoder.prefill(prompt, 0);
+    int position = static_cast<int>(prompt.size());
     while (true) {
         const int token = sampler.sample(logits);
         if (token == Tokenizer::kBos || token == Tokenizer::kEos) break;

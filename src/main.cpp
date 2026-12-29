@@ -4,6 +4,7 @@
 #include <io.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include "bench.h"
@@ -24,6 +26,7 @@
 #include "model.h"
 #include "perplexity.h"
 #include "sampler.h"
+#include "threadpool.h"
 #include "tokenizer.h"
 
 namespace {
@@ -40,17 +43,25 @@ constexpr const char* kUsage =
     "  -n count     most tokens to generate (default 256)\n"
     "  --temp x     randomness; 0 always picks the likeliest token (default 0.8)\n"
     "  --top-p x    sample from the likeliest tokens adding up to x (default 0.9)\n"
-    "  --seed n     repeat the same random choices (default: different each time)\n";
+    "  --seed n     repeat the same random choices (default: different each time)\n"
+    "  --threads n  threads to use (default: three quarters of the cores)\n";
 
 struct UsageError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+
+// Speed peaks a little below the core count. With every core in use, any other
+// program's work holds up all the threads (see bench/RESULTS.md).
+int default_threads() {
+    return std::max(1, static_cast<int>(std::thread::hardware_concurrency() * 3 / 4));
+}
 
 struct Options {
     std::filesystem::path model, tokenizer, perplexity_file;
     std::optional<std::string> prompt;
     bool bench = false;
     int max_new_tokens = 256;
+    int threads = default_threads();
     std::optional<std::uint64_t> seed;
     SamplerOptions sampler;
 };
@@ -96,6 +107,8 @@ Options parse_options(int argc, wchar_t** argv) {
             o.bench = true;
         } else if (name == "-n") {
             o.max_new_tokens = parse_number<int>(name, to_utf8(value()));
+        } else if (name == "--threads") {
+            o.threads = parse_number<int>(name, to_utf8(value()));
         } else if (name == "--temp") {
             o.sampler.temperature = parse_number<float>(name, to_utf8(value()));
         } else if (name == "--top-p") {
@@ -106,6 +119,7 @@ Options parse_options(int argc, wchar_t** argv) {
             throw UsageError("unknown option '" + name + "'");
         }
     }
+    if (o.threads < 1 || o.threads > 256) throw UsageError("--threads must be 1 to 256");
     if (o.max_new_tokens < 0) throw UsageError("-n must be 0 or more");
     const int modes = o.prompt.has_value() + !o.perplexity_file.empty() + o.bench;
     if (modes > 1) throw UsageError("use only one of -p, --perplexity, and --bench");
@@ -131,7 +145,7 @@ void print_model(const Model& model) {
                 static_cast<unsigned long long>(model.file_size()));
 }
 
-void run_prompt(const Model& model, const Tokenizer& tokenizer, Options o) {
+void run_prompt(const Model& model, ThreadPool& pool, const Tokenizer& tokenizer, Options o) {
     o.sampler.seed = o.seed ? *o.seed : std::random_device{}();
     Sampler sampler(o.sampler);
     std::vector<int> tokens = {Tokenizer::kBos};
@@ -145,7 +159,7 @@ void run_prompt(const Model& model, const Tokenizer& tokenizer, Options o) {
     };
     write(tokenizer.decode(prompt));
     int previous = tokens.back();
-    Decoder decoder(model);
+    Decoder decoder(model, pool);
     generate(decoder, tokens, o.max_new_tokens, sampler, [&](int token) {
         write(tokenizer.decode(previous, token));
         previous = token;
@@ -156,12 +170,12 @@ void run_prompt(const Model& model, const Tokenizer& tokenizer, Options o) {
     }
 }
 
-void run_perplexity(const Model& model, const Tokenizer& tokenizer, const Options& o) {
+void run_perplexity(const Model& model, ThreadPool& pool, const Tokenizer& tokenizer, const Options& o) {
     const MmapFile file(o.perplexity_file);
     const std::vector<int> tokens =
         tokenizer.encode({reinterpret_cast<const char*>(file.data()), file.size()});
     const double result =
-        perplexity(model, tokens, [](std::size_t done, std::size_t total, double so_far) {
+        perplexity(model, pool, tokens, [](std::size_t done, std::size_t total, double so_far) {
             std::fprintf(stderr, "chunk %zu of %zu: %.4f\n", done, total, so_far);
         });
     std::printf("perplexity: %.4f (%zu tokens)\n", result, tokens.size());
@@ -177,8 +191,9 @@ void run(const Options& o) {
         return;
     }
     const Model model = Model::load_llama2c(o.model);
+    ThreadPool pool(o.threads);
     if (o.bench) {
-        run_bench(model);
+        run_bench(model, pool);
         return;
     }
     if (!o.prompt && o.perplexity_file.empty()) {
@@ -187,9 +202,9 @@ void run(const Options& o) {
     }
     const Tokenizer tokenizer = Tokenizer::load(o.tokenizer, model.config().vocab_size);
     if (o.prompt) {
-        run_prompt(model, tokenizer, o);
+        run_prompt(model, pool, tokenizer, o);
     } else {
-        run_perplexity(model, tokenizer, o);
+        run_perplexity(model, pool, tokenizer, o);
     }
 }
 

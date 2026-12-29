@@ -1,12 +1,59 @@
 // Kernel tests with expected values worked out by hand.
+#include <algorithm>
 #include <cmath>
+#include <random>
+#include <vector>
 
 #include "check.h"
 #include "kernels.h"
+#include "kernels_avx2.h"
 
 bool near(float a, double b, double tolerance = 1e-6) { return std::abs(a - b) <= tolerance; }
 
+// Rounding error grows with the size of the terms, not of their sum.
+void test_avx2_matches_scalar() {
+    std::mt19937 random(1);
+    std::uniform_real_distribution<float> uniform(-1, 1);
+    // Every length up to 200 covers all the leftover sizes. One offset float makes
+    // the data unaligned, as it is in the model file.
+    for (std::size_t n = 0; n <= 200; ++n) {
+        std::vector<float> a(n + 1), b(n + 1);
+        double scale = 1e-30;
+        for (std::size_t i = 1; i <= n; ++i) {
+            a[i] = uniform(random);
+            b[i] = uniform(random);
+            scale += std::abs(double(a[i]) * b[i]);
+        }
+        float expected;
+        matmul(&expected, a.data() + 1, b.data() + 1, 1, n);
+        CHECK(std::abs(dot_avx2(a.data() + 1, b.data() + 1, n) - expected) <= 2e-6 * scale);
+    }
+
+    // Sizes that leave a remainder in every direction, whatever the block size.
+    for (const std::size_t rows : {1, 2, 3, 4, 7, 12}) {
+        for (const std::size_t n : {1, 2, 3, 4, 5, 8, 11}) {
+            for (const std::size_t cols : {1, 7, 8, 15, 172, 1030}) {
+                const std::size_t stride = rows + 2;
+                std::vector<float> w(rows * cols), x(n * cols), actual(n * stride, 99.0f);
+                std::generate(w.begin(), w.end(), [&] { return uniform(random); });
+                std::generate(x.begin(), x.end(), [&] { return uniform(random); });
+                matmul_batch_avx2(actual.data(), stride, w.data(), x.data(), n, rows, cols);
+                std::vector<float> expected(rows);
+                for (std::size_t t = 0; t < n; ++t) {
+                    matmul(expected.data(), w.data(), &x[t * cols], rows, cols);
+                    for (std::size_t r = 0; r < rows; ++r) {
+                        CHECK(near(actual[t * stride + r], expected[r], 1e-6 * cols + 1e-6));
+                    }
+                    // The gap between vectors must be left alone.
+                    CHECK(actual[t * stride + rows] == 99.0f);
+                }
+            }
+        }
+    }
+}
+
 int main() {
+    test_avx2_matches_scalar();
     {  // Non-square, so swapping rows and columns fails.
         const float w[] = {1, 2, 3, 4, 5, 6};
         const float x[] = {1, 0, -2};

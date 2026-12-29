@@ -131,13 +131,15 @@ The stories260K tokenizer collapses repeated spaces, but `tok512.bin` doesn't re
 
 Make one change at a time. Each gets a test against the scalar version and a row in the results table.
 
-1. [ ] **Profile** (Visual Studio profiler). Expect matmul to dominate
-2. [ ] **AVX2 + FMA dot product**, with several accumulators to hide FMA latency
-3. [ ] **Thread pool** with persistent workers. Hand out small chunks of rows on demand: with an equal split, the fast cores wait for the slow ones. Plot tokens/s from 1 to 16 threads; the best count may be below 16
-4. [ ] **Batched prompt processing**: run many prompt tokens through each layer together, which turns matrix-vector work into matrix-matrix work
-5. [ ] **Cache-blocked matmul** for that batched path
+1. [x] **Profile** (done with timers around each kernel). Matmul takes 97.6% of the time
+2. [x] **AVX2 + FMA dot product**, with several accumulators to hide FMA latency
+3. [x] **Thread pool** with persistent workers. Hand out small chunks of rows on demand: with an equal split, the fast cores wait for the slow ones. Plot tokens/s from 1 to 16 threads; the best count may be below 16
+4. [x] **Batched prompt processing**: run many prompt tokens through each layer together, which turns matrix-vector work into matrix-matrix work
+5. [x] **Cache-blocked matmul** for that batched path
 
 Steps 4 and 5 speed up the prompt only. Generation handles one token at a time, so each weight is read once per token and there is nothing for blocking to reuse.
+
+Result on stories110M: generation went from 18.3 to 174 tokens/s (58% of the ceiling), and the prompt from 23.9 to about 1,500. See `bench/RESULTS.md`.
 
 **Done when:** M2 and M3 tests still pass, and fp32 generation on stories110M reaches at least 50% of `measured bandwidth / model size` (298 tokens/s, so at least 149), or you can show with a profile why it doesn't.
 

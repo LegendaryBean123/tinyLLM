@@ -1,6 +1,6 @@
 # tinyLLM: project notes
 
-Raw material for the README and a portfolio blurb. Covers M0 to M4, as of 2026-12-29. Milestones are defined in `PLAN.md`.
+Raw material for the README and a portfolio blurb. Covers M0 to M5, as of 2026-12-29. Milestones are defined in `PLAN.md`.
 
 ## In one sentence
 
@@ -10,11 +10,11 @@ A C++20 program that loads pretrained Llama-style weights and generates text on 
 
 | Milestone | State |
 |---|---|
-| M0 Setup, M1 Load weights, M2 Forward pass, M3 Text generation, M4 KV cache and benchmarks | Done |
-| M5 AVX2 and threading | Next |
-| M6 int8 and 4-bit, M7 SmolLM2 and llama.cpp comparison, M8 Write-up | Planned |
+| M0 Setup, M1 Load weights, M2 Forward pass, M3 Text generation, M4 KV cache and benchmarks, M5 AVX2 and threading | Done |
+| M6 Quantization | Next |
+| M7 SmolLM2 and llama.cpp comparison, M8 Write-up | Planned |
 
-**Don't claim yet:** quantization, SIMD, multithreading, GGUF support, SmolLM2 support, or a llama.cpp comparison. The current math is plain single-threaded scalar code, so the speeds below are a baseline, not a selling point.
+**Don't claim yet:** quantization, GGUF support, SmolLM2 support, or a llama.cpp comparison.
 
 ## Key stats
 
@@ -34,29 +34,34 @@ A C++20 program that loads pretrained Llama-style weights and generates text on 
 - Perplexity is measured on 32 KB of TinyStories validation text: 8,691 tokens for stories15M and 15,695 for stories260K. For stories15M, the text was compared in five parts, which agreed to at least 6 figures.
 - The tokenizer matches SentencePiece on 24 test strings for stories15M (emoji, accents, Japanese, Cyrillic, repeated spaces, empty input) and 18 for stories260K, plus the full perplexity text for both.
 
-### Speed (scalar, one thread, fp32)
+### Speed (fp32)
 
 | | stories15M | stories110M |
 |---|---|---|
-| Prompt | 374 tokens/s | 23.9 tokens/s |
-| Generation | 147 tokens/s | 18.3 tokens/s |
-| Peak memory, including the mapped model | 69 MB | 518 MB |
+| Generation, scalar on 1 thread | 147 tokens/s | 18.3 tokens/s |
+| Generation, AVX2 on 1 thread | 409 tokens/s | 66.9 tokens/s |
+| Generation, AVX2 on 12 threads | about 990 tokens/s | 174 tokens/s |
+| Prompt, scalar on 1 thread | 374 tokens/s | 23.9 tokens/s |
+| Prompt, AVX2 on 12 threads, batched and cache-blocked | about 7,900 tokens/s | about 1,540 tokens/s |
+| Peak memory, including the mapped model | 70 MB | 520 MB |
 
-- **KV cache:** at 256 tokens of context, stories15M takes 6.9 ms per new token instead of 623 ms, about 90 times faster. The logits are bit-for-bit identical to the uncached version.
-- **Memory bandwidth:** 130.7 GB/s measured, 85% of the theoretical 153.6 GB/s. That caps stories110M at about 298 tokens/s, and the baseline reaches 6% of it.
+- **Overall on stories110M:** generation is 9.5 times faster than the scalar version, and prompt processing about 65 times faster.
+
+- **KV cache:** at 256 tokens of context, stories15M takes 6.9 ms per new token instead of 623 ms, about 90 times faster (scalar code). The logits were bit-for-bit identical to the uncached version.
+- **Memory bandwidth:** 130.7 GB/s measured, 85% of the theoretical 153.6 GB/s. That caps stories110M at about 298 tokens/s, and generation now reaches 58% of that.
 - Full tables are in `bench/RESULTS.md`.
 
 ### Code
 
 | | |
 |---|---|
-| C++ source | about 1,480 lines |
-| C++ tests | about 830 lines, plus 140 for standalone benchmarks |
+| C++ source | about 1,820 lines |
+| C++ tests | about 950 lines, plus 140 for standalone benchmarks |
 | Python reference and download tools | about 350 lines, plus llama2.c's `model.py` |
-| Tests | 17, passing in Debug and Release |
+| Tests | 18, passing in Debug and Release |
 | Compiler warnings at `/W4` | 0 |
 | Dependencies of the program | C++ standard library and Windows API only |
-| Release executable | 109 KB (uses the shared Microsoft C++ runtime) |
+| Release executable | 120 KB (uses the shared Microsoft C++ runtime) |
 
 ### Test machine
 
@@ -117,9 +122,27 @@ Sample, from stories15M at temperature 0.8, top-p 0.9, seed 1:
 - **Problem:** the plan put the 4-bit SmolLM2 file at 76 MB. llama.cpp's source shows that it stores this model's token embeddings as 8-bit even in a 4-bit file.
 - **Fix:** the estimate is now about 90 MB, and the theoretical speed ceiling dropped from about 2,030 to 1,710 tokens/s.
 
+### 8. A bug that appeared only with one thread
+
+- **Problem:** the thread pool promised to hand out work in small pieces, but with one thread it passed everything in a single call. The attention code relied on the promise, so it computed only the first head.
+- **How it was found:** a new unit test for the pool failed. The model tests passed, because they all used four threads.
+- **Fix:** the pool now keeps its promise at any thread count, and the model test runs with 1, 3 and 8 threads. That test gives wrong results at every position if the bug is put back.
+- **Lesson:** test the simplest configuration too.
+
+### 9. More threads made it slower
+
+- **Problem:** on a 16-core CPU, generation peaked at about 177 tokens/s with 14 threads and fell to 145 with 16.
+- **Likely cause:** every step waits for all threads, so with no core free, any other program's work delays everyone.
+- **Fix:** hand out small pieces of work on demand, since the cores run at different speeds, and use three quarters of the cores by default.
+
+### 10. A benchmark too noisy to trust
+
+- **Problem:** two runs minutes apart disagreed on whether a small change to the matmul helped.
+- **Fix:** build every variant and alternate between them, five runs each. The change was worth about 10% on stories110M, and nothing measurable on stories15M.
+
 ## Known limitations
 
-- Slow for its hardware so far: one thread and no SIMD. M5 addresses this.
+- Needs a CPU with AVX2, FMA and F16C.
 - Windows and MSVC only.
 - Loads only llama2.c's fp32 format.
 - The models write simple children's stories. They are not chat models.
@@ -132,17 +155,18 @@ Sample, from stories15M at temperature 0.8, top-p 0.9, seed 1:
 
 **Longer**
 
-> I built tinyLLM to understand how language models work below the library level. It memory-maps the model weights and implements the tokenizer, transformer and sampler in C++20, using only the standard library and the Windows API. Every step of the first layer, and the output of every layer, is tested against PyTorch. On a 15-million-parameter model, 200 greedily generated tokens match exactly and perplexity agrees to four decimal places. I also planted bugs on purpose to confirm that the tests catch them. A KV cache makes each new token about 90 times cheaper at 256 tokens of context. Next steps are AVX2 and multithreading, and 4-bit quantization, benchmarked against llama.cpp.
+> I built tinyLLM to understand how language models work below the library level. It memory-maps the model weights and implements the tokenizer, transformer and sampler in C++20, using only the standard library and the Windows API. Every step of the first layer, and the output of every layer, is tested against PyTorch. On a 15-million-parameter model, 200 greedily generated tokens match exactly and perplexity agrees to four decimal places. I also planted bugs on purpose to confirm that the tests catch them. Using AVX2, a thread pool and cache blocking, a 110-million-parameter model generates 174 tokens per second on a laptop, 9.5 times faster than my scalar version and 58% of what the memory bandwidth allows. Next steps are 4-bit quantization and a comparison with llama.cpp.
 
 **Resume bullets**
 
 - Built an LLM inference engine in C++20 with no ML libraries, including the BPE tokenizer, transformer and sampling
 - Matched PyTorch within a 1e-4 error limit at every compared step, with identical greedy output over 200 tokens on two models
+- Sped up generation 9.5 times and prompt processing about 65 times over scalar code on a 110M-parameter model, using AVX2, a thread pool and cache-blocked matrix multiplication
 - Designed a comparison test that names the first diverging step, and validated it by planting five realistic bugs
 
 ## Fill in later
 
-- [ ] Speedup from each optimization, with a chart (M5)
+- [ ] Chart of the speedup from each optimization, from the table in `bench/RESULTS.md` (M8)
 - [ ] Size, memory, speed and perplexity at fp32, 8-bit and 4-bit (M6)
 - [ ] Comparison with llama.cpp on SmolLM2-135M (M7)
 

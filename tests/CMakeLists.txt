@@ -22,6 +22,7 @@ add_tinyllm_test(test_forward_15m test_forward
 add_tinyllm_test(test_decoder_260k test_decoder ${MODELS}/stories260K/stories260K.bin 512)
 add_tinyllm_test(test_decoder_15m test_decoder ${MODELS}/stories15M.bin 64)
 add_tinyllm_test(test_sampler test_sampler)
+add_tinyllm_test(test_threadpool test_threadpool)
 
 set(TEXT_260K ${MODELS}/stories260K/stories260K.bin ${MODELS}/stories260K/tok512.bin
   ${MODELS}/stories260K/stories260K.text.ref)

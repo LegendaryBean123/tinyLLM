@@ -37,12 +37,12 @@ void print_speed(const char* name, std::vector<double> speeds) {
 
 }  // namespace
 
-void run_bench(const Model& model) {
+void run_bench(const Model& model, ThreadPool& pool) {
     const int vocab = model.config().vocab_size;
     if (model.config().max_seq_len < kPromptTokens + kGeneratedTokens) {
         throw std::runtime_error("the model's context is too short for the benchmark");
     }
-    Decoder decoder(model);
+    Decoder decoder(model, pool);
 
     // The speed doesn't depend on which tokens these are.
     std::vector<int> prompt = {Tokenizer::kBos};
@@ -53,10 +53,7 @@ void run_bench(const Model& model) {
     std::vector<double> prompt_speeds, generation_speeds;
     for (int run = -1; run < kRuns; ++run) {  // run -1 is the warm-up
         auto start = std::chrono::steady_clock::now();
-        std::span<const float> logits;
-        for (int i = 0; i < kPromptTokens; ++i) {
-            logits = decoder.forward(prompt[i], i, i + 1 == kPromptTokens);
-        }
+        std::span<const float> logits = decoder.prefill(prompt, 0);
         const double prompt_seconds = seconds_since(start);
 
         // Greedy, and carries on past an end-of-text token.
@@ -77,8 +74,8 @@ void run_bench(const Model& model) {
         throw std::runtime_error("cannot read the process's memory use");
     }
     constexpr double kMB = 1e6;
-    std::printf("Benchmark: %d prompt + %d generated tokens, median of %d runs\n", kPromptTokens,
-                kGeneratedTokens, kRuns);
+    std::printf("Benchmark: %d prompt + %d generated tokens, %d threads, median of %d runs\n",
+                kPromptTokens, kGeneratedTokens, pool.size(), kRuns);
     print_speed("prompt", prompt_speeds);
     print_speed("generation", generation_speeds);
     std::printf("  model       %8.1f MB\n", static_cast<double>(model.file_size()) / kMB);
