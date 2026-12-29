@@ -14,7 +14,7 @@ Do the milestones in order, and don't start one until the previous one's "Done w
 | SIMD | AVX2, **no AVX-512** | Write AVX2 kernels only. AVX-VNNI (fast int8 dot products) is available |
 | Memory | 32 GB LPDDR5X-9600, 128-bit | 153.6 GB/s theoretical; the CPU cores will reach less, so measure it (M4) |
 | Cache | 24 MB L2 in total, 18 MB L3 | A quantized 15M model fits in cache, so it can't demonstrate the bandwidth limit |
-| Tools | MSVC 14.51, CMake 4.5, git, Python 3.14 with numpy | Missing: PyTorch (needed from M2) |
+| Tools | MSVC 14.51, CMake 4.5, git, Python 3.14 with numpy | PyTorch is in `.venv`; set it up with `tools/requirements.txt` |
 
 ## Models
 
@@ -62,7 +62,7 @@ Keep the scalar kernels permanently. They are what the fast ones are tested agai
 - [x] `git init`; ignore `build/`, `models/`, and the Python virtual environment
 - [x] Keep builds and models out of OneDrive (`C:\dev` is outside it)
 - [x] CMake project: C++20, `/W4`, `/arch:AVX2`, Debug and Release, tests run by `ctest`
-- [ ] Virtual environment with PyTorch, for `tools/` only
+- [x] Virtual environment with PyTorch, for `tools/` only
 - [x] Small startup report that uses CPUID to print AVX2, FMA, F16C, and AVX-VNNI support
 
 **Done when:** a clean clone builds and a trivial test passes in both configurations.
@@ -83,19 +83,19 @@ Keep the scalar kernels permanently. They are what the fast ones are tested agai
 
 Use plain scalar loops and reprocess the full sequence each time. Clarity matters here, speed doesn't.
 
-- [ ] First write `tools/dump_reference.py`: run llama2.c's `model.py` on fixed token IDs and save the output of every step in layer 0, the output of every layer, and the final logits
+- [x] First write `tools/dump_reference.py`: run llama2.c's `model.py` on fixed token IDs and save the output of every step in layer 0, the output of every layer, and the final logits
   - Pass `targets` to the model, or it returns logits for the last position only
   - Set `flash` to false on each attention module and register a causal `mask` buffer. The default built-in attention hides the scores and softmax output
-- [ ] Implement and test one at a time: matmul, RMSNorm (epsilon 1e-5), softmax, RoPE, attention, SwiGLU
-- [ ] Assemble the block: `x += attn(norm(x))`, then `x += ffn(norm(x))`
-- [ ] Comparison test that reports the **first** step that diverges
+- [x] Implement and test one at a time: matmul, RMSNorm (epsilon 1e-5), softmax, RoPE, attention, SwiGLU
+- [x] Assemble the block: `x += attn(norm(x))`, then `x += ffn(norm(x))`
+- [x] Comparison test that reports the **first** step that diverges
 
 Likely bugs:
 - RoPE pairs adjacent elements `(0,1), (2,3)...` here; the Hugging Face code pairs the two halves
 - SwiGLU is `w2(silu(w1(x)) * w3(x))`, and swapping w1 and w3 still gives plausible text
 - Missing causal mask, or missing `1/sqrt(head_dim)`
 
-**Done when:** on both stories260K and stories15M, every step is within about 1e-4 relative error, logits are within about 1e-3, and the top token matches at every position.
+**Done when:** on both stories260K and stories15M, every step is within about 1e-4 relative error, logits are within about 1e-3, and the top token matches at every position. Error is the largest difference divided by the RMS of the expected values, except for attention weights, where it is the absolute difference: most are nearly zero, so even PyTorch fp32 is 3e-4 from fp64 by the RMS measure.
 
 ## M3: Generation
 

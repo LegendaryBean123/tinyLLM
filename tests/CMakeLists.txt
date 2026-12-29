@@ -1,15 +1,21 @@
-function(add_tinyllm_test name)
-  add_executable(${name} ${name}.cpp)
-  target_link_libraries(${name} PRIVATE tinyllm_core)
-  add_test(NAME ${name} COMMAND ${name})
+# add_tinyllm_test(name source [args...])
+# A test returns 77 to report itself as skipped, when a downloaded file is missing.
+function(add_tinyllm_test name source)
+  if(NOT TARGET ${source})
+    add_executable(${source} ${source}.cpp)
+    target_link_libraries(${source} PRIVATE tinyllm_core)
+  endif()
+  add_test(NAME ${name} COMMAND ${source} ${ARGN})
+  set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
 endfunction()
 
-add_tinyllm_test(test_cpu_info)
-add_tinyllm_test(test_model)
+set(MODELS ${PROJECT_SOURCE_DIR}/models)
 
-# Needs the downloaded model. Reported as skipped when the file is missing.
-add_executable(test_stories15m test_stories15m.cpp)
-target_link_libraries(test_stories15m PRIVATE tinyllm_core)
-add_test(NAME test_stories15m
-  COMMAND test_stories15m ${PROJECT_SOURCE_DIR}/models/stories15M.bin)
-set_tests_properties(test_stories15m PROPERTIES SKIP_RETURN_CODE 77)
+add_tinyllm_test(test_cpu_info test_cpu_info)
+add_tinyllm_test(test_model test_model)
+add_tinyllm_test(test_kernels test_kernels)
+add_tinyllm_test(test_stories15m test_stories15m ${MODELS}/stories15M.bin)
+add_tinyllm_test(test_forward_260k test_forward
+  ${MODELS}/stories260K/stories260K.bin ${MODELS}/stories260K/stories260K.ref)
+add_tinyllm_test(test_forward_15m test_forward
+  ${MODELS}/stories15M.bin ${MODELS}/stories15M.ref)

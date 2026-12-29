@@ -15,6 +15,10 @@ struct ModelConfig {
     int max_seq_len = 0;
     bool shared_output = true;  // the output matrix is the token embeddings
 
+    // Not stored in llama2.c files; these are what its models use.
+    float rope_theta = 10000.0f;
+    float norm_eps = 1e-5f;
+
     int head_dim() const { return dim / n_heads; }
     int kv_dim() const { return head_dim() * n_kv_heads; }
 };
