@@ -99,6 +99,7 @@ void run(const Model& model, const std::vector<int>& tokens, const std::vector<f
         return std::span<const int>(tokens).subspan(begin, end - begin);
     };
     for (const int split : {1, 5, Decoder::kMaxBatch, Decoder::kMaxBatch + 1, n - 1}) {
+        if (split >= n) continue;  // the stories260K test is long enough for all of them
         CHECK(same(decoder.prefill(part(0, split), 0), split - 1));
         CHECK(decoder.length() == split);
         CHECK(same(decoder.prefill(part(split, n), split), n - 1));

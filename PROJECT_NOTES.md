@@ -1,6 +1,6 @@
 # tinyLLM: project notes
 
-Raw material for the README and a portfolio blurb. Covers M0 to M7, as of 2026-12-29. Milestones are defined in `PLAN.md`.
+Raw material for the README and a portfolio blurb. Covers M0 to M8, as of 2026-12-30. Milestones are defined in `PLAN.md`.
 
 ## In one sentence
 
@@ -10,10 +10,9 @@ A C++20 program that loads pretrained Llama-style weights and generates text on 
 
 | Milestone | State |
 |---|---|
-| M0 Setup, M1 Load weights, M2 Forward pass, M3 Text generation, M4 KV cache and benchmarks, M5 AVX2 and threading, M6 Quantization, M7 SmolLM2 and llama.cpp comparison | Done |
-| M8 Write-up | Next |
+| M0 Setup, M1 Load weights, M2 Forward pass, M3 Text generation, M4 KV cache and benchmarks, M5 AVX2 and threading, M6 Quantization, M7 SmolLM2 and llama.cpp comparison, M8 Write-up and final optimizations | Done |
 
-**Don't claim:** that it is as fast as llama.cpp, or that it loads any GGUF file. It loads Llama models in F32, Q8_0 or Q4_0 with SmolLM's tokenizer.
+**Don't claim:** that it is faster than llama.cpp in general. It generates faster on one small model, on one laptop, and is slower on fp32 and 4-bit prompts. Don't claim either that it loads any GGUF file. It loads Llama models in F32, Q8_0 or Q4_0 with SmolLM's tokenizer.
 
 ## Key stats
 
@@ -33,7 +32,9 @@ A C++20 program that loads pretrained Llama-style weights and generates text on 
 - Perplexity is measured on 32 KB of TinyStories validation text: 8,691 tokens for stories15M and 15,695 for stories260K. For stories15M, the text was compared in five parts, which agreed to at least 6 figures.
 - The tokenizer matches SentencePiece on 24 test strings for stories15M (emoji, accents, Japanese, Cyrillic, repeated spaces, empty input) and 18 for stories260K, plus the full perplexity text for both.
 
-### Speed (fp32)
+### Speed (fp32, as measured in M4 and M5)
+
+Final speeds are in the next sections and in `bench/RESULTS.md`.
 
 | | stories15M | stories110M |
 |---|---|---|
@@ -65,29 +66,40 @@ A C++20 program that loads pretrained Llama-style weights and generates text on 
 - 4-bit is only 8% faster than 8-bit despite reading 36% fewer bytes: compute, not memory, has become the main limit.
 - These speeds come from a later session than the fp32 table above, where the same fp32 model measured 174 tokens/s. Compare speeds only within one table.
 
+### Final speed
+
+stories110M, every version measured in one session, tokens/s:
+
+| | Generation | Prompt |
+|---|---|---|
+| Scalar, 1 thread | 17 | 22 |
+| Final, fp32 | 239 (14 times faster) | 3,952 (183 times faster) |
+| Final, 8-bit | 689 (41 times) | 3,504 |
+| Final, 4-bit | 914 (54 times) | 3,207 |
+
 ### SmolLM2-135M against llama.cpp
 
 | | fp32 | 8-bit (Q8_0) | 4-bit (Q4_0) |
 |---|---|---|---|
-| Generation, tinyLLM and llama.cpp | 100 and 145 tokens/s (69%) | 188 and 325 (58%) | 173 and 414 (42%) |
-| Prompt, tinyLLM and llama.cpp | 825 and 3,452 tokens/s (24%) | 664 and 2,119 (31%) | 524 and 3,343 (16%) |
-| Peak memory, tinyLLM and llama.cpp | 555 and 587 MB | 160 and 192 MB | 107 and 199 MB |
-| Perplexity | 8.8756, equal to PyTorch | 8.9552 (+0.9%) | 10.6888 (+20.4%) |
+| Generation, tinyLLM and llama.cpp | 182 and 149 tokens/s (1.22x) | 475 and 356 (1.34x) | 607 and 424 (1.43x) |
+| Prompt, tinyLLM and llama.cpp | 2,955 and 3,350 tokens/s (0.88x) | 2,529 and 2,043 (1.24x) | 2,298 and 3,202 (0.72x) |
+| Peak memory, tinyLLM and llama.cpp | 558 and 587 MB | 164 and 192 MB | 111 and 199 MB |
+| Perplexity | 8.8756, equal to PyTorch | 8.9616 (+1.0%) | 10.6918 (+20.5%) |
+| Share of the bandwidth ceiling | 75% | 52% | 42% |
 
 - fp32 greedy output matches llama.cpp for 100 of 100 tokens, and token IDs match on 62 varied strings.
-- The laptop was slower than usual during this comparison, for both programs alike. The percentages are fair; the absolute speeds should be measured again.
 
 ### Code
 
 | | |
 |---|---|
-| C++ source | about 3,200 lines, plus a generated Unicode table |
-| C++ tests | about 1,690 lines, plus 140 for standalone benchmarks |
-| Python reference and download tools | about 800 lines, plus llama2.c's `model.py` |
+| C++ source | about 3,490 lines, plus a generated Unicode table |
+| C++ tests | about 1,780 lines, plus 145 for standalone benchmarks |
+| Python reference and download tools | about 910 lines, plus llama2.c's `model.py` |
 | Tests | 30, passing in Debug and Release |
 | Compiler warnings at `/W4` | 0 |
 | Dependencies of the program | C++ standard library and Windows API only |
-| Release executable | 191 KB (uses the shared Microsoft C++ runtime) |
+| Release executable | 201 KB (uses the shared Microsoft C++ runtime) |
 
 ### Test machine
 
@@ -174,18 +186,20 @@ Sample, from stories15M at temperature 0.8, top-p 0.9, seed 1:
 - **Cause:** a tiny change can flip a value from one int8 step to the next, and later layers amplify it.
 - **Fix:** instead of a loose limit, stricter tests in the right places. The kernels are compared on every matrix with identical inputs, and results must be bit-for-bit identical for any batch size or thread count.
 
-### 12. A slowdown that was the power cord
+### 12. A slowdown with the wrong explanation
 
 - **Problem:** after the quantization work, fp32 generation had dropped from 174 to 118 tokens/s.
-- **Investigation:** alternating with the previous version showed it was now just as slow. The laptop was running on battery.
-- **Fix:** a benchmark script that alternates between models and refuses to run on battery.
+- **First explanation:** the previous version was now just as slow, and the laptop was on battery. So I blamed the battery, and made the benchmark scripts refuse to run on it.
+- **What was wrong:** later the laptop ran just as slowly while plugged in, and then at full speed on battery. The scripts had been blocking good sessions and allowing a bad one.
+- **Fix:** the scripts now measure memory bandwidth before and after each benchmark, since it shows the slowdown directly. The real cause is still unknown.
+- **Lesson:** one coincidence isn't a cause. Check the thing that matters, not a stand-in for it.
 
 ### 13. The same angles, computed 360 times
 
 - **Problem:** SmolLM2 ran at a much smaller share of its speed limit than stories110M.
 - **Cause:** the rotary embedding recomputed its cosines and sines for every head in every layer, on one thread. In 12 layers this went unnoticed; SmolLM2 has 30.
 - **Fix:** compute them once per batch. Prompts became about 35 to 40% faster on both models.
-- **Also tried:** storing each head's cache together. It made no clear difference, so I took it out again.
+- **Also tried:** storing each head's cache together. It made no clear difference, so I took it out again. (It paid off in M8, once attention itself was fast.)
 
 ### 14. Which Unicode?
 
@@ -193,11 +207,20 @@ Sample, from stories15M at temperature 0.8, top-p 0.9, seed 1:
 - **Investigation:** all of them were added in Unicode 16, and llama.cpp's table is older. I tested the original tokenizer on those characters, and it uses Unicode 16.
 - **Decision:** follow the original.
 
-### 15. Plugged in, but slow
+### 15. Catching up with llama.cpp by looking in the right place
 
-- **Problem:** during the llama.cpp comparison the laptop ran at about two thirds of its usual speed, although Windows reported mains power and no limits.
-- **How it was found:** the memory bandwidth test, which doesn't depend on my inference code, had dropped by the same proportion.
-- **Response:** alternate the two programs so the comparison stays fair, label the table, and plan to repeat it.
+- **Problem:** in the first comparison, tinyLLM generated at 42% to 69% of llama.cpp's speed, and processed prompts at 16% to 31%.
+- **Expected cause:** the matrix kernels.
+- **What the profile showed:** on fp32 prompts, attention took 38% of the time for very little arithmetic. It used a scalar `exp` and went through memory for every earlier token.
+- **Fix:** AVX2 attention first, then kernels that work on four vectors or rows at once, fewer and larger thread jobs, and larger batches. Each was compared by alternating builds.
+- **Result:** generation 1.2 to 1.4 times llama.cpp's speed on this model and laptop, and prompts 0.7 to 1.2 times.
+
+### 16. Was that a coin flip or a bug?
+
+- **Problem:** after the new kernels, a quantized model picked a different token from the reference at 1 of 64 positions.
+- **Tempting answer:** "just rounding", and loosen the test.
+- **Investigation:** I changed one layer's norm in the reference by a few parts in a million, 11 times. The gap between those two tokens moved between -0.12 and +0.15, and up to 2 of 64 picks changed.
+- **Fix:** test limits based on that measurement, while the kernels are still compared strictly on identical inputs.
 
 ## Known limitations
 
@@ -205,7 +228,7 @@ Sample, from stories15M at temperature 0.8, top-p 0.9, seed 1:
 - Windows and MSVC only.
 - Of GGUF files, loads only Llama models in F32, Q8_0 or Q4_0 with SmolLM's tokenizer rules. Otherwise only llama2.c's fp32 format and its own quantized files.
 - Special tokens can't be written in a prompt, so there is no chat mode.
-- Quantized prompts are processed no faster than fp32 ones.
+- 4-bit prompts are slower than llama.cpp's, which rearranges the weights at load time.
 - The stories models write simple children's stories, and SmolLM2-135M is a small base model. None is a chat model.
 
 ## Draft blurbs
@@ -216,21 +239,22 @@ Sample, from stories15M at temperature 0.8, top-p 0.9, seed 1:
 
 **Longer**
 
-> I built tinyLLM to understand how language models work below the library level. It memory-maps the model weights and implements the tokenizer, transformer and sampler in C++20, using only the standard library and the Windows API. Every step of the first layer, and the output of every layer, is tested against PyTorch. On a 15-million-parameter model, 200 greedily generated tokens match exactly and perplexity agrees to four decimal places. I also planted bugs on purpose to confirm that the tests catch them. Using AVX2, a thread pool and cache blocking, a 110-million-parameter model generates 174 tokens per second on a laptop, 9.5 times faster than my scalar version and 58% of what the memory bandwidth allows. 8-bit weights make it 2.4 times faster again with almost no loss of quality. It also runs SmolLM2-135M from GGUF files, matching llama.cpp token for token over 100 tokens at 69% of its speed.
+> I built tinyLLM to understand how language models work below the library level. It memory-maps the model weights and implements the tokenizer, transformer and sampler in C++20, using only the standard library and the Windows API. Every step of the first layer, and the output of every layer, is tested against PyTorch. On a 15-million-parameter model, 200 greedily generated tokens match exactly and perplexity agrees to four decimal places. I also planted bugs on purpose to confirm that the tests catch them. Using AVX2, a thread pool and cache blocking, a 110-million-parameter model generates 239 tokens per second on a laptop, 14 times faster than my scalar version and 80% of what the memory bandwidth allows. 8-bit weights raise that to 689 with almost no loss of quality. It also runs SmolLM2-135M from GGUF files. There it matches llama.cpp token for token over 100 tokens and, on my laptop, generates 1.2 to 1.4 times as fast.
 
 **Resume bullets**
 
 - Built an LLM inference engine in C++20 with no ML libraries, including the BPE tokenizer, transformer and sampling
 - Matched PyTorch within a 1e-4 error limit at every compared step, with identical greedy output over 200 tokens on two models
-- Sped up generation 9.5 times and prompt processing about 65 times over scalar code on a 110M-parameter model, using AVX2, a thread pool and cache-blocked matrix multiplication
+- Sped up fp32 generation 14 times and prompt processing about 180 times over scalar code on a 110M-parameter model, using AVX2, a thread pool and cache-blocked matrix multiplication
+- Added 8-bit and 4-bit weights and a GGUF loader; generates 1.2 to 1.4 times as fast as llama.cpp's CPU build on SmolLM2-135M on the test laptop
 - Designed a comparison test that names the first diverging step, and validated it by planting five realistic bugs
 
 ## Fill in later
 
-- [ ] Chart of the speedup from each optimization, from the table in `bench/RESULTS.md` (M8)
+- [x] Chart of the speedup from each optimization, from the table in `bench/RESULTS.md` (M8)
 - [x] Size, memory, speed and perplexity at fp32, 8-bit and 4-bit (M6)
 - [x] Comparison with llama.cpp on SmolLM2-135M (M7)
-- [ ] The same comparison with the laptop at full speed
+- [x] The same comparison with the laptop at full speed
 
 ## Credits
 

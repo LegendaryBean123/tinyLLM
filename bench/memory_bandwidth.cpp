@@ -1,5 +1,7 @@
 // Measures how fast the CPU cores can read memory together. This sets the ceiling
 // on tokens/s for models too big for the cache.
+//
+// Usage: memory_bandwidth [threads]   (default: every count up to the number of cores)
 #include <immintrin.h>
 
 #include <algorithm>
@@ -8,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <thread>
 #include <vector>
 
@@ -59,13 +62,18 @@ double gigabytes_per_second(const std::vector<std::uint8_t>& buffer, int n_threa
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::vector<std::uint8_t> buffer(kBufferBytes);
     for (std::size_t i = 0; i < buffer.size(); ++i) buffer[i] = static_cast<std::uint8_t>(i * 31);
 
     const int max_threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    const int only = argc > 1 ? std::atoi(argv[1]) : 0;
+    if (argc > 2 || only < 0 || only > max_threads || (argc == 2 && only == 0)) {
+        std::fputs("usage: memory_bandwidth [threads]\n", stderr);
+        return 2;
+    }
     std::printf("threads   median GB/s   best GB/s\n");
-    for (int n = 1; n <= max_threads; ++n) {
+    for (int n = only ? only : 1; n <= (only ? only : max_threads); ++n) {
         std::vector<double> speeds;
         for (int run = 0; run < kRuns; ++run) speeds.push_back(gigabytes_per_second(buffer, n));
         std::sort(speeds.begin(), speeds.end());

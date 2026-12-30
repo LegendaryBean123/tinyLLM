@@ -191,12 +191,12 @@ One known difference: letters added in Unicode 16 are split as the original toke
 
 ## M8: Write-up
 
-- [ ] README: what it does, how to build it, sample output
-- [ ] Chart of tokens/s after each optimization
-- [ ] Measured speed against the bandwidth ceiling at each precision
-- [ ] Explanation of the gap to llama.cpp, backed by profiles
-  - Likely places to look: a cache-blocked kernel for quantized prompts, fewer and larger thread-pool jobs per layer, and how attention scales with threads
-- [ ] Repeat the llama.cpp comparison when the laptop runs at full speed (`memory_bandwidth` should show about 130 GB/s; M7 had 101)
+- [x] README: what it does, how to build it, sample output
+- [x] Chart of tokens/s after each optimization
+- [x] Measured speed against the bandwidth ceiling at each precision
+- [x] Explanation of the gap to llama.cpp, backed by profiles
+  - The profiles pointed to attention, the quantized kernels, and too many small jobs. Fixing those took generation from 42-69% of llama.cpp's speed to 122-143%, and prompts from 16-31% to 72-124%
+- [x] Repeat the llama.cpp comparison when the laptop runs at full speed (`memory_bandwidth` showed 128 to 131 GB/s; M7 had 101)
 
 Theoretical ceilings for SmolLM2-135M (134.5M parameters) at the theoretical 153.6 GB/s and the 130.7 GB/s measured in M4:
 

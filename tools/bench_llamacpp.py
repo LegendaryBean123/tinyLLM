@@ -4,7 +4,7 @@ Usage: python tools/bench_llamacpp.py
 Both get the same file, thread count, prompt length (128) and generated tokens (64, after
 that prompt), and a context just large enough. llama.cpp is the CPU-only build that
 tools/setup_smollm2.py downloads, with its default settings. The two alternate, so that
-drifts in the machine's speed affect both alike. Refuses to run on battery.
+drifts in the machine's speed affect both alike. Stops if the computer is running slowly.
 """
 import csv
 import ctypes
@@ -13,9 +13,8 @@ import pathlib
 import re
 import statistics
 import subprocess
-import sys
 
-from bench_models import TINYLLM, on_battery
+from bench_models import TINYLLM, check_speed
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 LLAMA_BENCH = ROOT / "external/llama-bin/llama-bench.exe"
@@ -56,16 +55,14 @@ def llamacpp(model):
 
 
 def main():
-    if on_battery():
-        sys.exit("On battery power, so the results wouldn't be comparable. Plug in and try again.")
+    check_speed("before")
     models = {t: ROOT / f"models/smollm2/smollm2-135m-{t}.gguf" for t in ("f32", "q8_0", "q4_0")}
     results = {}
     for _ in range(ROUNDS):
         for name, model in models.items():
             for program in (tinyllm, llamacpp):
                 results.setdefault((name, program.__name__), []).append(program(model))
-    if on_battery():
-        sys.exit("The power was unplugged during the run. Plug in and try again.")
+    check_speed("after")
 
     print(f"{'':16} {'prompt':>8} {'(range)':>14} {'generation':>11} {'(range)':>12} {'peak MB':>8}")
     for (name, program), rows in results.items():

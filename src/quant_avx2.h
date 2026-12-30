@@ -12,6 +12,9 @@
 
 // For vectors 0 to n - 1 of x, computes w[rows, cols] * x. Vector t's results go to
 // out[t * out_stride], out[t * out_stride + 1], ...
+// The result for a row and a vector is the same whatever n and rows are. Fastest when
+// `rows` is a multiple of kQuantRows.
+inline constexpr std::size_t kQuantRows = 4;
 void matmul_quantized_avx2(float* out, std::size_t out_stride, WeightType type,
                            const std::byte* w, const QuantizedInput& x, std::size_t n,
                            std::size_t rows, std::size_t cols, bool vnni);

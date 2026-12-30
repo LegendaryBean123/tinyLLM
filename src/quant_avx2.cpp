@@ -15,29 +15,39 @@ __m256i dot_u8_s8(__m256i u, __m256i s) {
     }
 }
 
-// Eight partial sums that add up to the block's dot product. `sum8` is unused here.
-template <bool kVnni>
-__m256i block_sums(const BlockQ8& w, const std::int8_t* x, std::int32_t) {
-    const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w.q));
-    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x));
-    // One side must be unsigned, so move the weight's sign over to x. That way round
-    // is safe for a weight of -128, because x never goes below -127.
-    return dot_u8_s8<kVnni>(_mm256_abs_epi8(q), _mm256_sign_epi8(v, q));
-}
-
-template <bool kVnni>
-__m256i block_sums(const BlockQ4& w, const std::int8_t* x, std::int32_t sum8) {
-    const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w.q));
-    const __m128i mask = _mm_set1_epi8(0x0F);
-    const __m128i low = _mm_and_si128(bytes, mask);
-    const __m128i high = _mm_and_si128(_mm_srli_epi16(bytes, 4), mask);
-    const __m256i nibbles = _mm256_set_m128i(high, low);
-    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x));
-    // The nibbles are already unsigned: sum((nibble - 8) * x) is
-    // sum(nibble * x) - 8 * sum(x), and the second part is known in advance.
-    const __m256i offset = _mm256_zextsi128_si256(_mm_cvtsi32_si128(sum8));
-    return _mm256_sub_epi32(dot_u8_s8<kVnni>(nibbles, v), offset);
-}
+// The weights of a block in the form the dot product needs, so that several inputs can
+// share the work of preparing them.
+struct PreparedQ8 {
+    __m256i weights, magnitudes;
+    explicit PreparedQ8(const BlockQ8& w)
+        : weights(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w.q))),
+          magnitudes(_mm256_abs_epi8(weights)) {}
+    template <bool kVnni>
+    __m256i sums(const std::int8_t* x, std::int32_t) const {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x));
+        // One side must be unsigned, so move the weight's sign over to x. That way round
+        // is safe for a weight of -128, because x never goes below -127.
+        return dot_u8_s8<kVnni>(magnitudes, _mm256_sign_epi8(v, weights));
+    }
+};
+struct PreparedQ4 {
+    __m256i nibbles;
+    explicit PreparedQ4(const BlockQ4& w) {
+        const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w.q));
+        const __m256i both = _mm256_set_m128i(_mm_srli_epi16(bytes, 4), bytes);
+        nibbles = _mm256_and_si256(both, _mm256_set1_epi8(0x0F));
+    }
+    template <bool kVnni>
+    __m256i sums(const std::int8_t* x, std::int32_t sum8) const {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x));
+        // The nibbles are already unsigned: sum((nibble - 8) * x) is
+        // sum(nibble * x) - 8 * sum(x), and the second part is known in advance.
+        const __m256i offset = _mm256_zextsi128_si256(_mm_cvtsi32_si128(sum8));
+        return _mm256_sub_epi32(dot_u8_s8<kVnni>(nibbles, v), offset);
+    }
+};
+PreparedQ8 prepare(const BlockQ8& w) { return PreparedQ8(w); }
+PreparedQ4 prepare(const BlockQ4& w) { return PreparedQ4(w); }
 
 float horizontal_sum(__m256 v) {
     __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
@@ -46,26 +56,74 @@ float horizontal_sum(__m256 v) {
     return _mm_cvtss_f32(s);
 }
 
+// sum += block sums x weight scale x input scale. Every kernel below adds up a row in
+// this one way, so a result doesn't depend on which of them computed it.
+template <bool kVnni, typename Prepared>
+__forceinline void add_block(__m256& sum, const Prepared& w, __m128 w_scale, const std::int8_t* x,
+                             const float* x_scale, const std::int32_t* sum8) {
+    const __m256 values = _mm256_cvtepi32_ps(w.template sums<kVnni>(x, *sum8));
+    const __m256 scale = _mm256_broadcastss_ps(_mm_mul_ss(w_scale, _mm_load_ss(x_scale)));
+    sum = _mm256_fmadd_ps(values, scale, sum);
+}
+
+template <typename Block>
+__forceinline __m128 weight_scale(const Block& w) {
+    return _mm_cvtph_ps(_mm_cvtsi32_si128(w.scale));
+}
+
+// One row with four inputs, for prompts: each block of weights is prepared once.
+template <typename Block, bool kVnni>
+void row_x4(float* out, std::size_t out_stride, const Block* w, const QuantizedInput& x,
+            std::size_t t, std::size_t n_blocks) {
+    const std::int8_t *x0 = x.values(t), *x1 = x.values(t + 1), *x2 = x.values(t + 2),
+                      *x3 = x.values(t + 3);
+    const float *c0 = x.scales(t), *c1 = x.scales(t + 1), *c2 = x.scales(t + 2), *c3 = x.scales(t + 3);
+    const std::int32_t *e0 = x.sums8(t), *e1 = x.sums8(t + 1), *e2 = x.sums8(t + 2), *e3 = x.sums8(t + 3);
+    __m256 s0 = _mm256_setzero_ps(), s1 = s0, s2 = s0, s3 = s0;
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        const auto p = prepare(w[b]);
+        const __m128 scale = weight_scale(w[b]);
+        const std::size_t i = b * kQuantBlock;
+        add_block<kVnni>(s0, p, scale, x0 + i, c0 + b, e0 + b);
+        add_block<kVnni>(s1, p, scale, x1 + i, c1 + b, e1 + b);
+        add_block<kVnni>(s2, p, scale, x2 + i, c2 + b, e2 + b);
+        add_block<kVnni>(s3, p, scale, x3 + i, c3 + b, e3 + b);
+    }
+    out[0] = horizontal_sum(s0);
+    out[out_stride] = horizontal_sum(s1);
+    out[2 * out_stride] = horizontal_sum(s2);
+    out[3 * out_stride] = horizontal_sum(s3);
+}
+
+// Four rows with one input, for generation. Four independent sums keep the CPU busy
+// while each addition finishes.
+template <typename Block, bool kVnni>
+void rows_x4(float* out, const Block* w, const std::int8_t* x, const float* scales,
+             const std::int32_t* sums8, std::size_t n_blocks) {
+    const Block *w0 = w, *w1 = w + n_blocks, *w2 = w + 2 * n_blocks, *w3 = w + 3 * n_blocks;
+    __m256 s0 = _mm256_setzero_ps(), s1 = s0, s2 = s0, s3 = s0;
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        const std::int8_t* v = x + b * kQuantBlock;
+        add_block<kVnni>(s0, prepare(w0[b]), weight_scale(w0[b]), v, scales + b, sums8 + b);
+        add_block<kVnni>(s1, prepare(w1[b]), weight_scale(w1[b]), v, scales + b, sums8 + b);
+        add_block<kVnni>(s2, prepare(w2[b]), weight_scale(w2[b]), v, scales + b, sums8 + b);
+        add_block<kVnni>(s3, prepare(w3[b]), weight_scale(w3[b]), v, scales + b, sums8 + b);
+    }
+    out[0] = horizontal_sum(s0);
+    out[1] = horizontal_sum(s1);
+    out[2] = horizontal_sum(s2);
+    out[3] = horizontal_sum(s3);
+}
+
 template <typename Block, bool kVnni>
 float dot_row(const Block* w, const std::int8_t* x, const float* scales, const std::int32_t* sums8,
               std::size_t n_blocks) {
-    const auto add = [&](__m256& sum, std::size_t b) {
-        const __m256 values =
-            _mm256_cvtepi32_ps(block_sums<kVnni>(w[b], x + b * kQuantBlock, sums8[b]));
-        const __m256 scale = _mm256_broadcastss_ps(_mm_mul_ss(
-            _mm_cvtph_ps(_mm_cvtsi32_si128(w[b].scale)), _mm_load_ss(&scales[b])));
-        sum = _mm256_fmadd_ps(values, scale, sum);
-    };
-    __m256 s0 = _mm256_setzero_ps(), s1 = s0, s2 = s0, s3 = s0;
-    std::size_t b = 0;
-    for (; b + 4 <= n_blocks; b += 4) {
-        add(s0, b);
-        add(s1, b + 1);
-        add(s2, b + 2);
-        add(s3, b + 3);
+    __m256 sum = _mm256_setzero_ps();
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        add_block<kVnni>(sum, prepare(w[b]), weight_scale(w[b]), x + b * kQuantBlock, scales + b,
+                         sums8 + b);
     }
-    for (; b < n_blocks; ++b) add(s0, b);
-    return horizontal_sum(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)));
+    return horizontal_sum(sum);
 }
 
 template <typename Block, bool kVnni>
@@ -73,10 +131,23 @@ void matmul(float* out, std::size_t out_stride, const std::byte* w, const Quanti
             std::size_t n, std::size_t rows, std::size_t cols) {
     const std::size_t n_blocks = cols / kQuantBlock;
     const Block* blocks = reinterpret_cast<const Block*>(w);
+    const std::size_t block_n = n - n % 4;
     for (std::size_t r = 0; r < rows; ++r) {
-        for (std::size_t t = 0; t < n; ++t) {
-            out[t * out_stride + r] = dot_row<Block, kVnni>(blocks + r * n_blocks, x.values(t),
-                                                            x.scales(t), x.sums8(t), n_blocks);
+        for (std::size_t t = 0; t < block_n; t += 4) {
+            row_x4<Block, kVnni>(out + t * out_stride + r, out_stride, blocks + r * n_blocks, x, t,
+                                 n_blocks);
+        }
+    }
+    for (std::size_t t = block_n; t < n; ++t) {
+        float* results = out + t * out_stride;
+        std::size_t r = 0;
+        for (; r + 4 <= rows; r += 4) {
+            rows_x4<Block, kVnni>(results + r, blocks + r * n_blocks, x.values(t), x.scales(t),
+                                  x.sums8(t), n_blocks);
+        }
+        for (; r < rows; ++r) {
+            results[r] = dot_row<Block, kVnni>(blocks + r * n_blocks, x.values(t), x.scales(t),
+                                               x.sums8(t), n_blocks);
         }
     }
 }
@@ -104,11 +175,11 @@ void matmul_quantized_avx2(float* out, std::size_t out_stride, WeightType type,
 }
 
 std::int32_t block_dot_avx2(const BlockQ8& w, const std::int8_t* x, bool vnni) {
-    return add_all(vnni ? block_sums<true>(w, x, 0) : block_sums<false>(w, x, 0));
+    return add_all(vnni ? prepare(w).sums<true>(x, 0) : prepare(w).sums<false>(x, 0));
 }
 
 std::int32_t block_dot_avx2(const BlockQ4& w, const std::int8_t* x, std::int32_t sum8, bool vnni) {
-    return add_all(vnni ? block_sums<true>(w, x, sum8) : block_sums<false>(w, x, sum8));
+    return add_all(vnni ? prepare(w).sums<true>(x, sum8) : prepare(w).sums<false>(x, sum8));
 }
 
 void QuantizedInput::set_avx2(std::size_t t, const float* x) {

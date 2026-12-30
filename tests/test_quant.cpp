@@ -127,7 +127,7 @@ void test_integer_sums() {
 }
 
 void test_matmul() {
-    constexpr std::size_t kRows = 5, kVectors = 3;
+    constexpr std::size_t kRows = 6, kVectors = 6;  // whole groups of 4 and leftovers
     for (const std::size_t cols : {32, 64, 96, 128, 160, 768}) {
         std::vector<float> x = random_floats(kVectors * cols);
         std::fill_n(x.begin(), 32, 0.0f);  // an all-zero block
@@ -155,20 +155,33 @@ void test_matmul() {
                 std::vector<float> out(kVectors * (kRows + 1), 99.0f);
                 matmul_quantized_avx2(out.data(), kRows + 1, type, q.data(), fast, kVectors, kRows,
                                       cols, vnni);
+                double squares = 0;
                 for (std::size_t t = 0; t < kVectors; ++t) {
                     for (std::size_t r = 0; r < kRows; ++r) {
                         const float expected =
                             dot_quantized(type, &q[r * bytes], scalar, t, cols);
                         CHECK(std::abs(out[t * (kRows + 1) + r] - expected) < 1e-5);
-                        // And it must be close to the fp32 answer.
+                        // And they must be close to the fp32 answers.
                         double exact = 0;
                         for (std::size_t i = 0; i < cols; ++i) {
                             exact += double(w[r * cols + i]) * x[t * cols + i];
                         }
-                        const double step = type == WeightType::q8_0 ? 0.002 : 0.03;
-                        CHECK(std::abs(expected - exact) < step * 0.1 * std::sqrt(double(cols)));
+                        squares += (expected - exact) * (expected - exact);
                     }
                     CHECK(out[t * (kRows + 1) + kRows] == 99.0f);
+                }
+                // Inputs and weights are about 0.1. The error of one product is a fraction
+                // of a step times that, and the errors of `cols` products partly cancel.
+                const double step = type == WeightType::q8_0 ? 0.002 : 0.03;
+                CHECK(std::sqrt(squares / (kRows * kVectors)) < step * 0.06 * std::sqrt(double(cols)));
+                // Each row and vector alone must give exactly the same results.
+                for (std::size_t r = 0; r < kRows; ++r) {
+                    std::vector<float> alone(kVectors);
+                    matmul_quantized_avx2(alone.data(), 1, type, &q[r * bytes], fast, kVectors, 1, cols,
+                                          vnni);
+                    for (std::size_t t = 0; t < kVectors; ++t) {
+                        CHECK(alone[t] == out[t * (kRows + 1) + r]);
+                    }
                 }
             }
         }

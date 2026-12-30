@@ -52,6 +52,75 @@ void test_avx2_matches_scalar() {
     }
 }
 
+// Every length up to 40 tests the leftovers after whole groups of 8.
+void test_vector_kernels() {
+    std::mt19937 random(2);
+    std::normal_distribution<float> normal(0, 5);
+    const auto values = [&](std::size_t n) {
+        std::vector<float> v(n);
+        for (float& x : v) x = normal(random);
+        return v;
+    };
+    const auto close = [](const std::vector<float>& a, const std::vector<float>& b, double limit) {
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (!(std::abs(a[i] - b[i]) <= limit * std::max(1e-6, double(std::abs(b[i]))))) return false;
+        }
+        return true;
+    };
+    for (std::size_t n = 1; n <= 40; ++n) {
+        const std::vector<float> x = values(n), y = values(n);
+        std::vector<float> fast(n), expected(n);
+        rmsnorm_avx2(fast.data(), x.data(), y.data(), n, 1e-5f);
+        rmsnorm(expected.data(), x.data(), y.data(), n, 1e-5f);
+        CHECK(close(fast, expected, 1e-6));
+
+        fast = expected = x;
+        softmax_avx2(fast.data(), n);
+        softmax(expected.data(), n);
+        CHECK(close(fast, expected, 2e-6));
+
+        fast = x;
+        silu_gate_avx2(fast.data(), y.data(), n);
+        for (std::size_t i = 0; i < n; ++i) expected[i] = silu(x[i]) * y[i];
+        CHECK(close(fast, expected, 2e-6));
+        std::vector<float> split = x;  // the same values whatever the ranges
+        silu_gate_avx2(split.data(), y.data(), n / 2);
+        silu_gate_avx2(split.data() + n / 2, y.data() + n / 2, n - n / 2);
+        CHECK(split == fast);
+    }
+    std::vector<float> extreme = {1000, -1000, 0, -200, 200, 90, -90, 1};
+    const std::vector<float> ones(8, 1.0f), before = extreme;
+    silu_gate_avx2(extreme.data(), ones.data(), 8);
+    for (std::size_t i = 0; i < 8; ++i) CHECK(std::abs(extreme[i] - silu(before[i])) < 1e-4);
+    extreme = before;
+    softmax_avx2(extreme.data(), 8);
+    CHECK(extreme[0] == 1.0f && extreme[1] < 1e-30f);
+
+    for (const std::size_t head_dim : {2, 8, 14, 48, 64, 128, 134}) {
+        for (const std::size_t n_keys : {1, 3, 4, 9, 70}) {
+            const std::size_t stride = head_dim + 5;
+            const std::vector<float> query = values(head_dim);
+            const std::vector<float> keys = values(n_keys * stride), vals = values(n_keys * stride);
+            std::vector<float> scores(n_keys), expected(head_dim), actual(head_dim), space(n_keys);
+            for (std::size_t s = 0; s < n_keys; ++s) {
+                matmul(&scores[s], &keys[s * stride], query.data(), 1, head_dim);
+                scores[s] *= 0.01f;
+            }
+            softmax(scores.data(), n_keys);
+            for (std::size_t s = 0; s < n_keys; ++s) {
+                for (std::size_t i = 0; i < head_dim; ++i) expected[i] += scores[s] * vals[s * stride + i];
+            }
+            attend_avx2(actual.data(), space.data(), query.data(), keys.data(), vals.data(), stride,
+                        n_keys, head_dim, 0.01f);
+            double worst = 0;
+            for (std::size_t i = 0; i < head_dim; ++i) {
+                worst = std::max(worst, double(std::abs(actual[i] - expected[i])));
+            }
+            CHECK(worst < 5e-5);  // the values are about 5
+        }
+    }
+}
+
 int main() {
     test_avx2_matches_scalar();
     {  // Non-square, so swapping rows and columns fails.
@@ -111,5 +180,6 @@ int main() {
         rotate(y.data(), angles.data(), 64);
         CHECK(x == y);
     }
+    test_vector_kernels();
     return test_result();
 }
