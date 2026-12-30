@@ -43,6 +43,7 @@ Decoder::Decoder(const Model& model, ThreadPool& pool, int context)
       out_(batch_floats(model.config().dim)),
       query_(batch_floats(model.config().dim)),
       heads_out_(batch_floats(model.config().dim)),
+      angles_(batch_floats(model.config().head_dim())),
       gate_(batch_floats(model.config().hidden_dim)),
       up_(batch_floats(model.config().hidden_dim)),
       logits_(model.config().vocab_size),
@@ -82,6 +83,10 @@ void Decoder::run_layers(std::span<const int> tokens, int position) {
     const Matrix& embedding = model_->weights().token_embedding;
     for (std::size_t t = 0; t < tokens.size(); ++t) {
         dequantize_row(embedding.type, &x_[t * dim], embedding.row(tokens[t]), dim);
+    }
+    const std::size_t head_dim = model_->config().head_dim();
+    for (std::size_t t = 0; t < tokens.size(); ++t) {
+        rope_angles(&angles_[t * head_dim], head_dim, position + t, model_->config().rope_theta);
     }
     for (int layer = 0; layer < model_->config().n_layers; ++layer) {
         attention(layer, position, tokens.size());
@@ -140,9 +145,9 @@ void Decoder::attention(int layer, std::size_t position, std::size_t n) {
     // Keys are stored already rotated, because their position never changes.
     for (std::size_t t = 0; t < n; ++t) {
         for (std::size_t h = 0; h < n_heads; ++h)
-            rope(&query_[t * dim + h * head_dim], head_dim, position + t, c.rope_theta);
+            rotate(&query_[t * dim + h * head_dim], &angles_[t * head_dim], head_dim);
         for (std::size_t h = 0; h < n_kv_heads; ++h)
-            rope(new_keys + t * kv_dim + h * head_dim, head_dim, position + t, c.rope_theta);
+            rotate(new_keys + t * kv_dim + h * head_dim, &angles_[t * head_dim], head_dim);
     }
 
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));

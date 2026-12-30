@@ -46,7 +46,8 @@ src/
   forward.*        transformer
   kernels.*        matmul, rmsnorm, softmax: scalar and AVX2 versions
   quant.*          int8 and 4-bit formats (M6)
-  tokenizer.*      SentencePiece-style BPE, later GPT-2 BPE
+  tokenizer.*      SentencePiece-style BPE
+  bpe_tokenizer.*  GPT-2-style BPE (M7)
   sampler.*        greedy, temperature, top-p
   threadpool.*     (M5)
 tests/             unit tests and reference comparisons
@@ -170,15 +171,21 @@ Generation on stories110M: 202 tokens/s at fp32, 480 at Q8_0, 519 at Q4_0. Promp
 
 ## M7: Real model and llama.cpp comparison
 
-- [ ] GGUF parser: header, typed metadata, tensor table, aligned data. Dimensions are listed in the reverse of PyTorch's order. Read each tensor's type separately, since files mix them
-- [ ] Take settings from metadata, not constants: RoPE base (100000 for SmolLM2, 10000 for the stories models), norm epsilon, KV heads
-- [ ] GPT-2-style BPE tokenizer: byte-to-unicode mapping, pre-splitting rules, ranked merges, special tokens. This is a second tokenizer, not a tweak to the first
-- [ ] Create fp32, Q8_0, and Q4_0 files with llama.cpp's own conversion and quantization tools
-- [ ] Support Q4_0 and Q8_0 tensors in the same file. SmolLM2 has no separate output matrix, so llama.cpp's quantizer stores its token embeddings as Q8_0 even in a Q4_0 file
-- [ ] `--ctx` option. At SmolLM2's full 8192 context the fp32 KV cache is about 377 MB, several times the 4-bit model; 2048 needs about 94 MB
-- [ ] Benchmark against a CPU-only llama.cpp build with the same file, thread count, prompt, and token count
+- [x] GGUF parser: header, typed metadata, tensor table, aligned data. Dimensions are listed in the reverse of PyTorch's order. Read each tensor's type separately, since files mix them
+- [x] Take settings from metadata, not constants: RoPE base (100000 for SmolLM2, 10000 for the stories models), norm epsilon, KV heads
+- [x] GPT-2-style BPE tokenizer: byte-to-unicode mapping, pre-splitting rules, ranked merges, special tokens. This is a second tokenizer, not a tweak to the first
+- [x] Create fp32, Q8_0, and Q4_0 files with llama.cpp's own conversion and quantization tools
+- [x] Support Q4_0 and Q8_0 tensors in the same file. SmolLM2 has no separate output matrix, so llama.cpp's quantizer stores its token embeddings as Q8_0 even in a Q4_0 file
+- [x] `--ctx` option, by default the model's maximum up to 2048. At SmolLM2's full 8192 context the fp32 KV cache is about 377 MB, several times the 4-bit model; 2048 needs about 94 MB
+- [x] Benchmark against a CPU-only llama.cpp build with the same file, thread count, prompt, and token count
 
 RoPE trap: llama.cpp's converter reorders the Q and K weights for Llama models so that adjacent pairing works. Your M2 RoPE is therefore right for GGUF files, but would be wrong for the original Hugging Face weights.
+
+`tools/setup_smollm2.py` downloads everything and creates the GGUF files; `tools/dump_smollm2_reference.py` writes the references.
+
+Results: token IDs match llama.cpp and the original tokenizer on 62 strings, including the 32 KB text. fp32 greedy output matches llama.cpp for 100 of 100 tokens, with log probabilities within 0.004, and perplexity equals PyTorch's (8.8756). tinyLLM generates at 69% of llama.cpp's speed at fp32, 58% at Q8_0 and 42% at Q4_0, and processes prompts at 16% to 31%. See `bench/RESULTS.md`.
+
+One known difference: letters added in Unicode 16 are split as the original tokenizer does, while llama.cpp's older table treats them as symbols.
 
 **Done when:** token IDs match llama.cpp on a varied test set, greedy fp32 output agrees with it for at least 50 tokens, and the comparison table is complete. Later differences can come from rounding, so check that the logits are close before treating one as a bug.
 
@@ -188,6 +195,8 @@ RoPE trap: llama.cpp's converter reorders the Q and K weights for Llama models s
 - [ ] Chart of tokens/s after each optimization
 - [ ] Measured speed against the bandwidth ceiling at each precision
 - [ ] Explanation of the gap to llama.cpp, backed by profiles
+  - Likely places to look: a cache-blocked kernel for quantized prompts, fewer and larger thread-pool jobs per layer, and how attention scales with threads
+- [ ] Repeat the llama.cpp comparison when the laptop runs at full speed (`memory_bandwidth` should show about 130 GB/s; M7 had 101)
 
 Theoretical ceilings for SmolLM2-135M (134.5M parameters) at the theoretical 153.6 GB/s and the 130.7 GB/s measured in M4:
 

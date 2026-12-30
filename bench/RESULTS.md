@@ -60,6 +60,38 @@ Speeds from `python tools/bench_models.py` with the eight model files, plugged i
 - AVX-VNNI against plain AVX2 was measured only on battery: 247 and 243 tokens/s for Q8_0, 273 and 258 for Q4_0. Both differences are within the noise.
 - On battery, fp32 fell to 118 tokens/s and measured bandwidth to 100 GB/s, so the script refuses to run unplugged.
 
+## SmolLM2-135M against llama.cpp (M7)
+
+`python tools/bench_llamacpp.py`: the same GGUF file, 12 threads, 128 prompt tokens, then 64 generated. llama.cpp is its official CPU-only build b13805 with default settings. The two programs alternate, three rounds of five runs each, and the table has the medians.
+
+| Format | Size | Generation, tinyLLM | Generation, llama.cpp | tinyLLM reaches | Prompt, tinyLLM | Prompt, llama.cpp | tinyLLM reaches | Peak memory, tinyLLM | Peak memory, llama.cpp |
+|---|---|---|---|---|---|---|---|---|---|
+| fp32 | 540 MB | 100 | 145 | 69% | 825 | 3,452 | 24% | 555 MB | 587 MB |
+| Q8_0 | 145 MB | 188 | 325 | 58% | 664 | 2,119 | 31% | 160 MB | 192 MB |
+| Q4_0 | 92 MB | 173 | 414 | 42% | 524 | 3,343 | 16% | 107 MB | 199 MB |
+
+**The laptop was running slowly in this session.** It was plugged in, but measured bandwidth was 101 GB/s instead of 131, and stories110M fp32 reached 128 tokens/s instead of 202. The cause is unknown. Both programs ran under the same conditions, so compare them with each other but not with the other tables.
+
+Accuracy, on the same files:
+
+| Format | Perplexity | Change | Greedy tokens that match llama.cpp | Average difference in log probability |
+|---|---|---|---|---|
+| fp32 | 8.8756 (PyTorch: 8.8756) | | 100 of 100 | 0.0008 |
+| Q8_0 | 8.9552 | +0.9% | 96 of 100 | 0.088 |
+| Q4_0 | 10.6888 | +20.4% | 100 of 100 | 0.075 |
+
+The tokens are compared one step at a time, always continuing from llama.cpp's own text.
+
+Where a generated token's time goes (Q8_0, 12 threads, timers in a scratch copy): matmul 62%, attention 32%, SiLU 4%, everything else 2%. SmolLM2 has 30 thin layers, so each token takes 211 matmuls of about 18 microseconds, and handing one job to 12 threads costs about 4.
+
+Two changes, each compared by alternating builds (Q8_0, median tokens/s):
+
+| Change | SmolLM2 prompt | SmolLM2 generation | stories110M prompt | stories110M generation | Kept |
+|---|---|---|---|---|---|
+| Before | 471 | 158 | 643 | 264 | |
+| Compute RoPE angles once per batch, not per layer and head | 630 | 167 | 915 | 305 | Yes |
+| Also store each head's keys and values together | 586 | 160 | 884 | 311 | No, no clear gain |
+
 ## Profile before M5 (step 1)
 
 stories110M, scalar, one thread. Measured with timers around each kernel in a scratch copy, not with the Visual Studio profiler:

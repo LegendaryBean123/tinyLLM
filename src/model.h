@@ -17,7 +17,7 @@ struct ModelConfig {
     int max_seq_len = 0;
     bool shared_output = true;  // the output matrix is the token embeddings
 
-    // Not stored in the file; these are what the stories models use.
+    // Stored only in GGUF files. The defaults are what the stories models use.
     float rope_theta = 10000.0f;
     float norm_eps = 1e-5f;
 
@@ -59,13 +59,14 @@ std::uint64_t llama2c_file_size(const ModelConfig& config);
 
 class Model {
 public:
-    // Loads a llama2.c .bin file or one written by quantize_model, without copying
-    // the weights. Throws std::runtime_error if the header is invalid or the size
-    // doesn't match it.
+    // Loads a llama2.c .bin file, one written by quantize_model, or a GGUF file of a
+    // Llama model, without copying the weights. Throws std::runtime_error if the file
+    // is invalid or needs something tinyLLM doesn't support.
     static Model load(const std::filesystem::path& path);
 
     const ModelConfig& config() const { return config_; }
     const ModelWeights& weights() const { return weights_; }
+    bool is_gguf() const { return is_gguf_; }
     std::uint64_t file_size() const { return file_.size(); }
 
 private:
@@ -74,10 +75,11 @@ private:
     MmapFile file_;
     ModelConfig config_;
     ModelWeights weights_;
+    bool is_gguf_ = false;
 };
 
-// Writes a quantized copy of an fp32 model. Norms stay fp32. `embedding_type` is for
+// Writes a quantized copy of an fp32 llama2.c model. Norms stay fp32. `embedding_type` is for
 // the token embeddings and the output matrix. Throws std::runtime_error if the model
-// is already quantized, if a row isn't a multiple of 32 long, or if writing fails.
+// is already quantized or came from a GGUF file, if a row isn't a multiple of 32 long, or if writing fails.
 void quantize_model(const Model& model, const std::filesystem::path& path, WeightType type,
                     WeightType embedding_type);

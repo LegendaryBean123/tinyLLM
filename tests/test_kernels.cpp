@@ -103,5 +103,13 @@ int main() {
         CHECK(near(x[2], -std::sin(0.03)));
         CHECK(near(x[3], std::cos(0.03)));
     }
+    {  // The two-step version gives exactly the same result.
+        std::vector<float> x(64), y(64), angles(64);
+        for (std::size_t i = 0; i < x.size(); ++i) x[i] = y[i] = 0.1f * static_cast<float>(i) - 3;
+        rope(x.data(), 64, 777, 100000.0f);
+        rope_angles(angles.data(), 64, 777, 100000.0f);
+        rotate(y.data(), angles.data(), 64);
+        CHECK(x == y);
+    }
     return test_result();
 }

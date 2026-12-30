@@ -1,4 +1,7 @@
 gguf
 numpy
+safetensors
 sentencepiece
+tokenizers
 torch
+transformers

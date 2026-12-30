@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "decoder.h"
-#include "tokenizer.h"
 
 namespace {
 
@@ -37,15 +36,15 @@ void print_speed(const char* name, std::vector<double> speeds) {
 
 }  // namespace
 
-void run_bench(const Model& model, ThreadPool& pool) {
+void run_bench(const Model& model, ThreadPool& pool, int context) {
     const int vocab = model.config().vocab_size;
-    if (model.config().max_seq_len < kPromptTokens + kGeneratedTokens) {
-        throw std::runtime_error("the model's context is too short for the benchmark");
+    Decoder decoder(model, pool, context);
+    if (decoder.context() < kPromptTokens + kGeneratedTokens) {
+        throw std::runtime_error("the context is too short for the benchmark");
     }
-    Decoder decoder(model, pool);
 
     // The speed doesn't depend on which tokens these are.
-    std::vector<int> prompt = {Tokenizer::kBos};
+    std::vector<int> prompt = {1};
     while (prompt.size() < kPromptTokens) {
         prompt.push_back(3 + static_cast<int>(prompt.size() * 7919 % (vocab - 3)));
     }

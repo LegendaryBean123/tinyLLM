@@ -42,3 +42,21 @@ void rope(float* x, std::size_t head_dim, std::size_t position, float theta) {
         x[i + 1] = a * s + b * c;
     }
 }
+
+void rope_angles(float* angles, std::size_t head_dim, std::size_t position, float theta) {
+    for (std::size_t i = 0; i < head_dim; i += 2) {
+        const float exponent = static_cast<float>(i) / static_cast<float>(head_dim);
+        const float angle = static_cast<float>(position) / std::pow(theta, exponent);
+        angles[i] = std::cos(angle);
+        angles[i + 1] = std::sin(angle);
+    }
+}
+
+void rotate(float* x, const float* angles, std::size_t head_dim) {
+    for (std::size_t i = 0; i < head_dim; i += 2) {
+        const float c = angles[i], s = angles[i + 1];
+        const float a = x[i], b = x[i + 1];
+        x[i] = a * c - b * s;
+        x[i + 1] = a * s + b * c;
+    }
+}

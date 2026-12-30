@@ -1,11 +1,14 @@
 #include "model.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
+
+#include "gguf.h"
 
 namespace {
 
@@ -38,22 +41,29 @@ int check_range(const char* name, std::int64_t value, std::int64_t max) {
     return static_cast<int>(value);
 }
 
-ModelConfig parse_config(const std::int32_t* h) {
+ModelConfig make_config(std::int64_t dim, std::int64_t hidden_dim, std::int64_t n_layers,
+                        std::int64_t n_heads, std::int64_t n_kv_heads, std::int64_t vocab_size,
+                        std::int64_t max_seq_len) {
     ModelConfig c;
-    c.dim = check_range("dim", h[0], 1 << 16);
-    c.hidden_dim = check_range("hidden_dim", h[1], 1 << 20);
-    c.n_layers = check_range("n_layers", h[2], 1 << 10);
-    c.n_heads = check_range("n_heads", h[3], 1 << 16);
-    c.n_kv_heads = check_range("n_kv_heads", h[4], 1 << 16);
-    // A negative vocab_size means the output matrix is stored separately.
-    const std::int64_t vocab = h[5];
-    c.shared_output = vocab >= 0;
-    c.vocab_size = check_range("vocab_size", vocab < 0 ? -vocab : vocab, 1 << 24);
-    c.max_seq_len = check_range("max_seq_len", h[6], 1 << 24);
+    c.dim = check_range("dim", dim, 1 << 16);
+    c.hidden_dim = check_range("hidden_dim", hidden_dim, 1 << 20);
+    c.n_layers = check_range("n_layers", n_layers, 1 << 10);
+    c.n_heads = check_range("n_heads", n_heads, 1 << 16);
+    c.n_kv_heads = check_range("n_kv_heads", n_kv_heads, 1 << 16);
+    c.vocab_size = check_range("vocab_size", vocab_size, 1 << 24);
+    c.max_seq_len = check_range("max_seq_len", max_seq_len, 1 << 24);
 
     if (c.dim % c.n_heads != 0) invalid("dim is not a multiple of n_heads");
     if (c.n_heads % c.n_kv_heads != 0) invalid("n_heads is not a multiple of n_kv_heads");
     if (c.head_dim() % 2 != 0) invalid("head size is odd, but RoPE needs pairs");
+    return c;
+}
+
+ModelConfig parse_config(const std::int32_t* h) {
+    // A negative vocab_size means the output matrix is stored separately.
+    const std::int64_t vocab = h[5];
+    ModelConfig c = make_config(h[0], h[1], h[2], h[3], h[4], vocab < 0 ? -vocab : vocab, h[6]);
+    c.shared_output = vocab >= 0;
     return c;
 }
 
@@ -167,6 +177,102 @@ bool is_quantized(WeightType type) {
     return type == WeightType::q8_0 || type == WeightType::q4_0;
 }
 
+ModelConfig gguf_config(const GgufFile& file) {
+    const std::string_view architecture = file.get_string("general.architecture");
+    if (architecture != "llama") {
+        throw std::runtime_error("unsupported model: its architecture is '" +
+                                 std::string(architecture) + "', not 'llama'");
+    }
+    const auto it = file.tensors().find("token_embd.weight");
+    if (it == file.tensors().end() || it->second.dims.size() < 2) {
+        invalid("the token embeddings are missing");
+    }
+    const std::int64_t n_heads = file.get_int("llama.attention.head_count");
+    const auto int_or = [&](const char* key, std::int64_t otherwise) {
+        return file.has(key) ? file.get_int(key) : otherwise;
+    };
+    ModelConfig c = make_config(
+        file.get_int("llama.embedding_length"), file.get_int("llama.feed_forward_length"),
+        file.get_int("llama.block_count"), n_heads, int_or("llama.attention.head_count_kv", n_heads),
+        static_cast<std::int64_t>(std::min<std::uint64_t>(it->second.dims[1], INT32_MAX)),
+        file.get_int("llama.context_length"));
+    c.shared_output = !file.tensors().contains("output.weight");
+    if (file.has("llama.rope.freq_base")) {
+        c.rope_theta = static_cast<float>(file.get_float("llama.rope.freq_base"));
+    }
+    c.norm_eps = static_cast<float>(file.get_float("llama.attention.layer_norm_rms_epsilon"));
+    if (!std::isfinite(c.rope_theta) || c.rope_theta < 1) invalid("bad RoPE base");
+    if (!std::isfinite(c.norm_eps) || c.norm_eps < 0) invalid("bad norm epsilon");
+
+    // Variants of the architecture that would load but give wrong results.
+    for (const char* key : {"llama.rope.dimension_count", "llama.attention.key_length",
+                            "llama.attention.value_length"}) {
+        if (int_or(key, c.head_dim()) != c.head_dim()) {
+            throw std::runtime_error(std::string("unsupported model: unusual ") + key);
+        }
+    }
+    if (file.has("llama.rope.scaling.type") && file.get_string("llama.rope.scaling.type") != "none") {
+        throw std::runtime_error("unsupported model: it uses RoPE scaling");
+    }
+    return c;
+}
+
+// Finds each tensor by name. Files can mix types, so each matrix keeps its own.
+ModelWeights gguf_weights(const GgufFile& file, const ModelConfig& c) {
+    std::size_t used = 0;
+    const auto matrix = [&](const std::string& name, std::uint64_t rows, std::uint64_t cols) {
+        const auto it = file.tensors().find(name);
+        if (it == file.tensors().end()) invalid("the tensor '" + name + "' is missing");
+        const GgufFile::Tensor& t = it->second;
+        std::vector<std::uint64_t> dims = {cols, rows};
+        dims.resize(std::max<std::size_t>(t.dims.size(), 2), 1);
+        std::vector<std::uint64_t> actual = t.dims;
+        actual.resize(dims.size(), 1);
+        if (actual != dims) invalid("the tensor '" + name + "' has the wrong shape");
+        const auto type = static_cast<WeightType>(t.type);
+        if (type != WeightType::f32 && !is_quantized(type)) {
+            throw std::runtime_error("unsupported model: the tensor '" + name + "' has type " +
+                                     std::to_string(t.type) + "; only F32, Q8_0 and Q4_0 are supported");
+        }
+        if (is_quantized(type) && cols % kQuantBlock != 0) {
+            invalid("quantized rows must be a multiple of 32 long");
+        }
+        ++used;
+        return Matrix{file.data(t, rows * row_bytes(type, cols)), type,
+                      static_cast<std::size_t>(rows), static_cast<std::size_t>(cols)};
+    };
+    const auto norm = [&](const std::string& name) {
+        const Matrix m = matrix(name, 1, c.dim);
+        if (m.type != WeightType::f32) invalid("the norm '" + name + "' is not F32");
+        return m.f32();
+    };
+
+    const std::uint64_t dim = c.dim, hidden = c.hidden_dim, kv_dim = c.kv_dim();
+    ModelWeights w;
+    w.token_embedding = matrix("token_embd.weight", c.vocab_size, dim);
+    for (int i = 0; i < c.n_layers; ++i) {
+        const std::string prefix = "blk." + std::to_string(i) + ".";
+        LayerWeights l;
+        l.attention_norm = norm(prefix + "attn_norm.weight");
+        l.wq = matrix(prefix + "attn_q.weight", dim, dim);
+        l.wk = matrix(prefix + "attn_k.weight", kv_dim, dim);
+        l.wv = matrix(prefix + "attn_v.weight", kv_dim, dim);
+        l.wo = matrix(prefix + "attn_output.weight", dim, dim);
+        l.ffn_norm = norm(prefix + "ffn_norm.weight");
+        l.w1 = matrix(prefix + "ffn_gate.weight", hidden, dim);
+        l.w2 = matrix(prefix + "ffn_down.weight", dim, hidden);
+        l.w3 = matrix(prefix + "ffn_up.weight", hidden, dim);
+        w.layers.push_back(l);
+    }
+    w.final_norm = norm("output_norm.weight");
+    w.output = c.shared_output ? w.token_embedding : matrix("output.weight", c.vocab_size, dim);
+    // A leftover tensor, such as a bias, means the model does something more.
+    if (used != file.tensors().size()) {
+        throw std::runtime_error("unsupported model: it has tensors that tinyLLM doesn't use");
+    }
+    return w;
+}
+
 }  // namespace
 
 std::uint64_t llama2c_file_size(const ModelConfig& config) {
@@ -179,6 +285,15 @@ Model Model::load(const std::filesystem::path& path) {
     MmapFile file(path);
     ModelConfig config;
     ModelWeights weights;
+    const std::span<const std::byte> bytes(file.data(), file.size());
+    if (GgufFile::has_magic(bytes)) {
+        const GgufFile gguf(bytes);
+        config = gguf_config(gguf);
+        weights = gguf_weights(gguf, config);
+        Model model(std::move(file), config, std::move(weights));
+        model.is_gguf_ = true;
+        return model;
+    }
     if (file.size() >= sizeof kMagic && std::memcmp(file.data(), kMagic, sizeof kMagic) == 0) {
         const auto header = read_header<QuantizedHeader>(file);
         if (header.version != kVersion) invalid("unsupported version");
@@ -212,6 +327,9 @@ void quantize_model(const Model& model, const std::filesystem::path& path, Weigh
     const ModelWeights& w = model.weights();
     if (!is_quantized(type) || !is_quantized(embedding_type)) {
         throw std::runtime_error("choose a quantized type");
+    }
+    if (model.is_gguf()) {  // the output format can't hold a GGUF file's settings
+        throw std::runtime_error("cannot quantize GGUF files; use llama.cpp's llama-quantize");
     }
     if (w.token_embedding.type != WeightType::f32) {
         throw std::runtime_error("the model is already quantized");

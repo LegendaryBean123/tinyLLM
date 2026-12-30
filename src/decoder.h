@@ -54,6 +54,7 @@ private:
     // Working space, reused by every call. One row per token in the batch.
     std::vector<float> x_, normed_, out_;   // [kMaxBatch, dim]
     std::vector<float> query_, heads_out_;  // [kMaxBatch, dim]
+    std::vector<float> angles_;             // [kMaxBatch, head_dim], for RoPE
     std::vector<float> gate_, up_;          // [kMaxBatch, hidden_dim]
     std::vector<float> logits_;             // [vocab_size]
     QuantizedInput input_;                  // for matmul with quantized weights

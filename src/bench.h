@@ -4,4 +4,5 @@
 #include "threadpool.h"
 
 // Measures prompt and generation speed and peak memory, and prints the results.
-void run_bench(const Model& model, ThreadPool& pool);
+// `context` is as for Decoder; its cache counts towards the memory.
+void run_bench(const Model& model, ThreadPool& pool, int context);

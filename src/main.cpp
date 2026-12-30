@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <exception>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -39,11 +40,14 @@ constexpr const char* kUsage =
     "       tinyllm -m model.bin --bench              measure speed and memory use\n"
     "\n"
     "options:\n"
-    "  -t file      tokenizer (default: tokenizer.bin in the model's folder)\n"
+    "  -t file      tokenizer (default: the model itself if it is a .gguf file,\n"
+    "               otherwise tokenizer.bin in the model's folder)\n"
     "  -n count     most tokens to generate (default 256)\n"
     "  --temp x     randomness; 0 always picks the likeliest token (default 0.8)\n"
     "  --top-p x    sample from the likeliest tokens adding up to x (default 0.9)\n"
     "  --seed n     repeat the same random choices (default: different each time)\n"
+    "  --ctx n      most tokens to keep in memory, prompt included (default: the\n"
+    "               model's maximum, up to 2048)\n"
     "  --threads n  threads to use (default: three quarters of the cores)\n";
 
 struct UsageError : std::runtime_error {
@@ -56,11 +60,16 @@ int default_threads() {
     return std::max(1, static_cast<int>(std::thread::hardware_concurrency() * 3 / 4));
 }
 
+// Memory for the context is set aside at the start. SmolLM2's full 8192 tokens would
+// take 377 MB, several times the size of the 4-bit model.
+constexpr int kDefaultMaxContext = 2048;
+
 struct Options {
     std::filesystem::path model, tokenizer, perplexity_file;
     std::optional<std::string> prompt;
     bool bench = false;
     int max_new_tokens = 256;
+    std::optional<int> context;
     int threads = default_threads();
     std::optional<std::uint64_t> seed;
     SamplerOptions sampler;
@@ -107,6 +116,8 @@ Options parse_options(int argc, wchar_t** argv) {
             o.bench = true;
         } else if (name == "-n") {
             o.max_new_tokens = parse_number<int>(name, to_utf8(value()));
+        } else if (name == "--ctx") {
+            o.context = parse_number<int>(name, to_utf8(value()));
         } else if (name == "--threads") {
             o.threads = parse_number<int>(name, to_utf8(value()));
         } else if (name == "--temp") {
@@ -120,13 +131,13 @@ Options parse_options(int argc, wchar_t** argv) {
         }
     }
     if (o.threads < 1 || o.threads > 256) throw UsageError("--threads must be 1 to 256");
+    if (o.context && *o.context < 1) throw UsageError("--ctx must be 1 or more");
     if (o.max_new_tokens < 0) throw UsageError("-n must be 0 or more");
     const int modes = o.prompt.has_value() + !o.perplexity_file.empty() + o.bench;
     if (modes > 1) throw UsageError("use only one of -p, --perplexity, and --bench");
     if (o.model.empty() && modes > 0) {
         throw UsageError("-m is required");
     }
-    if (o.tokenizer.empty()) o.tokenizer = o.model.parent_path() / "tokenizer.bin";
     return o;
 }
 
@@ -140,6 +151,7 @@ void print_model(const Model& model) {
     std::printf("  KV heads:    %d\n", c.n_kv_heads);
     std::printf("  vocab_size:  %d\n", c.vocab_size);
     std::printf("  max_seq_len: %d\n", c.max_seq_len);
+    std::printf("  RoPE base:   %g\n", c.rope_theta);
     std::printf("  output:      %s\n", c.shared_output ? "shared with embeddings" : "separate");
     std::printf("  weights:     %s\n", type_name(model.weights().layers[0].wq.type));
     std::printf("  embeddings:  %s\n", type_name(model.weights().token_embedding.type));
@@ -150,19 +162,18 @@ void print_model(const Model& model) {
 void run_prompt(const Model& model, ThreadPool& pool, const Tokenizer& tokenizer, Options o) {
     o.sampler.seed = o.seed ? *o.seed : std::random_device{}();
     Sampler sampler(o.sampler);
-    std::vector<int> tokens = {Tokenizer::kBos};
-    const std::vector<int> prompt = tokenizer.encode(*o.prompt);
-    tokens.insert(tokens.end(), prompt.begin(), prompt.end());
+    const std::vector<int> tokens = tokenizer.encode_prompt(*o.prompt);
+    const int stop[] = {tokenizer.bos(), tokenizer.eos()};
 
     // Written straight away, so the text appears as it is generated.
     const auto write = [](const std::string& text) {
         std::fwrite(text.data(), 1, text.size(), stdout);
         std::fflush(stdout);
     };
-    write(tokenizer.decode(prompt));
+    write(tokenizer.decode(tokens));
     int previous = tokens.back();
-    Decoder decoder(model, pool);
-    generate(decoder, tokens, o.max_new_tokens, sampler, [&](int token) {
+    Decoder decoder(model, pool, *o.context);
+    generate(decoder, tokens, o.max_new_tokens, sampler, stop, [&](int token) {
         write(tokenizer.decode(previous, token));
         previous = token;
     });
@@ -177,13 +188,14 @@ void run_perplexity(const Model& model, ThreadPool& pool, const Tokenizer& token
     const std::vector<int> tokens =
         tokenizer.encode({reinterpret_cast<const char*>(file.data()), file.size()});
     const double result =
-        perplexity(model, pool, tokens, [](std::size_t done, std::size_t total, double so_far) {
-            std::fprintf(stderr, "chunk %zu of %zu: %.4f\n", done, total, so_far);
-        });
+        perplexity(model, pool, tokens, tokenizer.bos(),
+                   [](std::size_t done, std::size_t total, double so_far) {
+                       std::fprintf(stderr, "chunk %zu of %zu: %.4f\n", done, total, so_far);
+                   });
     std::printf("perplexity: %.4f (%zu tokens)\n", result, tokens.size());
 }
 
-void run(const Options& o) {
+void run(Options o) {
     const CpuFeatures cpu = detect_cpu_features();
     if (!cpu.avx2 || !cpu.fma || !cpu.f16c) {
         throw std::runtime_error("tinyLLM needs AVX2, FMA, and F16C");
@@ -193,20 +205,29 @@ void run(const Options& o) {
         return;
     }
     const Model model = Model::load(o.model);
+    const int max_context = model.config().max_seq_len;
+    if (!o.context) o.context = std::min(max_context, kDefaultMaxContext);
+    if (*o.context > max_context) {
+        throw std::runtime_error("--ctx is " + std::to_string(*o.context) +
+                                 ", but the model supports at most " + std::to_string(max_context));
+    }
+    if (o.tokenizer.empty()) {
+        o.tokenizer = model.is_gguf() ? o.model : o.model.parent_path() / "tokenizer.bin";
+    }
     ThreadPool pool(o.threads);
     if (o.bench) {
-        run_bench(model, pool);
+        run_bench(model, pool, *o.context);
         return;
     }
     if (!o.prompt && o.perplexity_file.empty()) {
         print_model(model);
         return;
     }
-    const Tokenizer tokenizer = Tokenizer::load(o.tokenizer, model.config().vocab_size);
+    const std::unique_ptr<Tokenizer> tokenizer = load_tokenizer(o.tokenizer, model.config().vocab_size);
     if (o.prompt) {
-        run_prompt(model, pool, tokenizer, o);
+        run_prompt(model, pool, *tokenizer, o);
     } else {
-        run_perplexity(model, pool, tokenizer, o);
+        run_perplexity(model, pool, *tokenizer, o);
     }
 }
 

@@ -2,9 +2,12 @@
 
 #include <cstdint>
 #include <cstring>
-#include <queue>
+#include <optional>
 #include <stdexcept>
 
+#include "bpe_tokenizer.h"
+#include "gguf.h"
+#include "merge.h"
 #include "mmap_file.h"
 
 namespace {
@@ -48,26 +51,9 @@ std::string normalize(std::string_view text) {
     return out;
 }
 
-// A piece of the text being merged. Pieces form a linked list in text order.
-struct Symbol {
-    std::size_t start, length;  // length 0 means merged into its neighbour
-    int previous, next;         // -1 at the ends
-};
-
-struct Merge {
-    float score;
-    int left, right;
-    std::size_t length;  // to detect merges that are out of date
-
-    // The best score comes first, then the leftmost pair.
-    bool operator<(const Merge& other) const {
-        return score != other.score ? score < other.score : left > other.left;
-    }
-};
-
 }  // namespace
 
-Tokenizer Tokenizer::load(const std::filesystem::path& path, int vocab_size) {
+SentencePieceTokenizer::SentencePieceTokenizer(const std::filesystem::path& path, int vocab_size) {
     const MmapFile file(path);
     std::size_t pos = 0;
     const auto take = [&](std::size_t n) {
@@ -86,8 +72,7 @@ Tokenizer Tokenizer::load(const std::filesystem::path& path, int vocab_size) {
     };
 
     const std::int32_t max_length = read_int();
-    Tokenizer t;
-    t.byte_ids_.fill(-1);
+    byte_ids_.fill(-1);
     for (int id = 0; id < vocab_size; ++id) {
         float score;
         std::memcpy(&score, take(sizeof score), sizeof score);
@@ -97,9 +82,9 @@ Tokenizer Tokenizer::load(const std::filesystem::path& path, int vocab_size) {
                                      std::to_string(id));
         }
         const std::byte* bytes = take(static_cast<std::size_t>(length));
-        t.pieces_.emplace_back(reinterpret_cast<const char*>(bytes),
-                               static_cast<std::size_t>(length));
-        t.scores_.push_back(score);
+        pieces_.emplace_back(reinterpret_cast<const char*>(bytes),
+                             static_cast<std::size_t>(length));
+        scores_.push_back(score);
     }
     if (pos != file.size()) {
         throw std::runtime_error("invalid tokenizer file: it holds more than " +
@@ -109,25 +94,24 @@ Tokenizer Tokenizer::load(const std::filesystem::path& path, int vocab_size) {
     // Special and raw-byte tokens stay out of ids_, so that typing "<0x0A>"
     // gives those six characters and not a newline.
     for (int id = kFirstNormalId; id < vocab_size; ++id) {
-        const int byte = byte_value(t.pieces_[id]);
+        const int byte = byte_value(pieces_[id]);
         if (byte >= 0) {
-            t.byte_ids_[byte] = id;
+            byte_ids_[byte] = id;
         } else {
-            t.ids_.emplace(t.pieces_[id], id);
+            ids_.emplace(pieces_[id], id);
         }
     }
-    for (const int id : t.byte_ids_) {
+    for (const int id : byte_ids_) {
         if (id < 0) throw std::runtime_error("invalid tokenizer file: missing raw-byte tokens");
     }
-    return t;
 }
 
-int Tokenizer::find(std::string_view piece) const {
+int SentencePieceTokenizer::find(std::string_view piece) const {
     const auto it = ids_.find(piece);
     return it == ids_.end() ? -1 : it->second;
 }
 
-std::vector<int> Tokenizer::encode(std::string_view input) const {
+std::vector<int> SentencePieceTokenizer::encode(std::string_view input) const {
     if (input.empty()) return {};
     const std::string normalized = normalize(input);
     const std::string_view text = normalized;
@@ -136,69 +120,63 @@ std::vector<int> Tokenizer::encode(std::string_view input) const {
     std::vector<Symbol> symbols;
     for (std::size_t pos = 0; pos < text.size();) {
         const std::size_t n = char_length(text.substr(pos));
-        const int i = static_cast<int>(symbols.size());
-        symbols.push_back({pos, n, i - 1, i + 1});
+        symbols.push_back({pos, n, find(text.substr(pos, n))});
         pos += n;
     }
-    symbols.back().next = -1;
 
-    // Repeatedly apply the best merge. A queue keeps this fast on long text.
-    std::priority_queue<Merge> merges;
-    const auto consider = [&](int left, int right) {
-        if (left < 0 || right < 0) return;
-        const std::size_t length = symbols[left].length + symbols[right].length;
-        const int id = find(text.substr(symbols[left].start, length));
-        if (id >= 0) merges.push({scores_[id], left, right, length});
-    };
-    for (int i = 1; i < static_cast<int>(symbols.size()); ++i) consider(i - 1, i);
-    while (!merges.empty()) {
-        const Merge m = merges.top();
-        merges.pop();
-        Symbol& left = symbols[m.left];
-        Symbol& right = symbols[m.right];
-        if (left.length == 0 || right.length == 0 || left.length + right.length != m.length) {
-            continue;  // one side has changed since this was queued
-        }
-        left.length = m.length;
-        left.next = right.next;
-        right.length = 0;
-        if (left.next >= 0) symbols[left.next].previous = m.left;
-        consider(left.previous, m.left);
-        consider(m.left, left.next);
-    }
+    merge_symbols(symbols, [&](const Symbol& a, const Symbol& b) -> std::optional<MergeResult> {
+        const int id = find(text.substr(a.start, a.length + b.length));
+        if (id < 0) return std::nullopt;
+        return MergeResult{scores_[id], id};
+    });
 
     std::vector<int> tokens;
     for (int i = 0; i >= 0; i = symbols[i].next) {
-        const std::string_view piece = text.substr(symbols[i].start, symbols[i].length);
-        const int id = find(piece);
-        if (id >= 0) {
-            tokens.push_back(id);
+        if (symbols[i].id >= 0) {
+            tokens.push_back(symbols[i].id);
         } else {
-            for (const char c : piece) tokens.push_back(byte_ids_[static_cast<unsigned char>(c)]);
+            for (const char c : text.substr(symbols[i].start, symbols[i].length)) tokens.push_back(byte_ids_[static_cast<unsigned char>(c)]);
         }
     }
     return tokens;
 }
 
-std::string Tokenizer::decode(int previous, int token) const {
+std::string SentencePieceTokenizer::decode(int previous, int token) const {
     if (token < 0 || token >= static_cast<int>(pieces_.size())) {
         throw std::invalid_argument("token ID out of range");
     }
-    if (token == kBos || token == kEos) return "";
+    if (token == bos() || token == eos()) return "";
     const std::string& piece = pieces_[token];
     const int byte = byte_value(piece);
     if (byte >= 0) return std::string(1, static_cast<char>(byte));
     // Undo the space that encode adds.
-    if (previous == kBos && piece.starts_with(' ')) return piece.substr(1);
+    if (previous == bos() && piece.starts_with(' ')) return piece.substr(1);
     return piece;
 }
 
 std::string Tokenizer::decode(std::span<const int> tokens) const {
     std::string text;
-    int previous = kBos;
+    int previous = bos();
     for (const int token : tokens) {
         text += decode(previous, token);
         previous = token;
     }
     return text;
+}
+
+std::vector<int> Tokenizer::encode_prompt(std::string_view text) const {
+    std::vector<int> tokens = encode(text);
+    if (adds_bos_ || tokens.empty()) tokens.insert(tokens.begin(), bos());
+    return tokens;
+}
+
+std::unique_ptr<Tokenizer> load_tokenizer(const std::filesystem::path& path, int vocab_size) {
+    {
+        const MmapFile file(path);
+        const std::span<const std::byte> bytes(file.data(), file.size());
+        if (GgufFile::has_magic(bytes)) {
+            return std::make_unique<BpeTokenizer>(GgufFile(bytes), vocab_size);
+        }
+    }
+    return std::make_unique<SentencePieceTokenizer>(path, vocab_size);
 }

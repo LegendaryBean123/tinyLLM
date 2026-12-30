@@ -12,8 +12,8 @@
 inline constexpr std::size_t kPerplexityChunk = 255;
 
 // Total negative log likelihood of one chunk (without BOS).
-double chunk_nll(const Model& model, ThreadPool& pool, std::span<const int> chunk);
+double chunk_nll(const Model& model, ThreadPool& pool, std::span<const int> chunk, int bos);
 
 // Calls on_chunk(chunks_done, total_chunks, perplexity_so_far) after each chunk.
-double perplexity(const Model& model, ThreadPool& pool, std::span<const int> tokens,
+double perplexity(const Model& model, ThreadPool& pool, std::span<const int> tokens, int bos,
                   const std::function<void(std::size_t, std::size_t, double)>& on_chunk = {});

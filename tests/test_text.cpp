@@ -1,11 +1,12 @@
 // Compares the tokenizer, greedy generation and perplexity with results written
-// by tools/dump_text_reference.py.
+// by tools/dump_text_reference.py or tools/dump_smollm2_reference.py.
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -31,11 +32,17 @@ struct Chunk {
     double nll;
 };
 
+struct TopTokens {
+    std::vector<int> ids;
+    std::vector<double> logprobs;
+};
+
 struct Reference {
     std::vector<Encoding> encodings;  // the last one is the whole perplexity text
     std::string prompt;
     std::vector<int> greedy;
     std::vector<Chunk> chunks;
+    std::vector<TopTokens> tops;  // one per generated token, from llama.cpp
 };
 
 std::string from_hex(const std::string& hex) {
@@ -71,12 +78,19 @@ Reference read_reference(const char* path) {
             Chunk c{};
             in >> c.n_tokens >> c.nll;
             ref.chunks.push_back(c);
+        } else if (kind == "top") {
+            std::size_t n = 0;
+            in >> n;
+            TopTokens top{std::vector<int>(n), std::vector<double>(n)};
+            for (std::size_t i = 0; i < n; ++i) in >> top.ids[i] >> top.logprobs[i];
+            ref.tops.push_back(top);
         } else {
             throw std::runtime_error("unknown record in reference file: " + kind);
         }
         if (!in) throw std::runtime_error("reference file is damaged");
     }
-    if (ref.encodings.empty() || ref.greedy.empty() || ref.chunks.empty()) {
+    // The quantized SmolLM2 files hold only llama.cpp's greedy text and top tokens.
+    if (ref.greedy.empty() || (ref.tops.empty() && (ref.encodings.empty() || ref.chunks.empty()))) {
         throw std::runtime_error("reference file is incomplete");
     }
     return ref;
@@ -92,14 +106,20 @@ void test_tokenizer(const Tokenizer& tokenizer, const Reference& ref) {
             std::fprintf(stderr, "  for: %s\n", e.text.substr(0, 80).c_str());
         }
     }
-    // Malformed UTF-8 falls back to raw bytes and survives a round trip.
     const std::string broken = "a\xFF\xC3 b\xE2\x96";
-    CHECK(tokenizer.decode(tokenizer.encode(broken)) == broken);
+    const std::string result = tokenizer.decode(tokenizer.encode(broken));
+    if (dynamic_cast<const SentencePieceTokenizer*>(&tokenizer) != nullptr) {
+        CHECK(result == broken);  // falls back to raw bytes
+    } else {
+        const std::string bad = "\xEF\xBF\xBD";  // U+FFFD
+        CHECK(result == "a" + bad + bad + " b" + bad + bad);
+    }
     std::printf("%zu strings compared\n", ref.encodings.size());
 }
 
-std::vector<int> with_bos(const std::vector<int>& ids) {
-    std::vector<int> out = {Tokenizer::kBos};
+std::vector<int> with_bos(const Tokenizer& tokenizer, const std::vector<int>& ids) {
+    std::vector<int> out = tokenizer.encode_prompt("");  // just BOS
+    if (tokenizer.encode_prompt("a").front() != tokenizer.bos()) out.clear();
     out.insert(out.end(), ids.begin(), ids.end());
     return out;
 }
@@ -108,8 +128,8 @@ std::vector<int> with_bos(const std::vector<int>& ids) {
 // token, then greedy generation must produce the same text. Checking it this way
 // takes one forward pass, not one per token.
 void test_greedy(const Model& model, const Tokenizer& tokenizer, const Reference& ref) {
-    const std::vector<int> prompt = with_bos(tokenizer.encode(ref.prompt));
-    const std::vector<int> expected = with_bos(ref.greedy);
+    const std::vector<int> prompt = tokenizer.encode_prompt(ref.prompt);
+    const std::vector<int> expected = with_bos(tokenizer, ref.greedy);
     CHECK(std::equal(prompt.begin(), prompt.end(), expected.begin()));
 
     const std::vector<float> logits = forward(model, expected);
@@ -123,30 +143,70 @@ void test_greedy(const Model& model, const Tokenizer& tokenizer, const Reference
     CHECK(matches == expected.size() - prompt.size());
 }
 
+// Follows llama.cpp's greedy text, comparing the log probabilities it gave its most
+// likely tokens at each step. Quantized models amplify tiny differences in rounding
+// (see test_decoder.cpp), so only fp32 can be held to a strict limit.
+void test_top(const Model& model, const Tokenizer& tokenizer, const Reference& ref) {
+    ThreadPool pool(4);
+    Decoder decoder(model, pool, static_cast<int>(ref.greedy.size()));
+    const std::size_t n_prompt = ref.greedy.size() - ref.tops.size();
+    CHECK(tokenizer.encode_prompt(ref.prompt) ==
+          std::vector<int>(ref.greedy.begin(), ref.greedy.begin() + static_cast<std::ptrdiff_t>(n_prompt)));
+
+    std::span<const float> logits = decoder.prefill(std::span(ref.greedy).first(n_prompt), 0);
+    std::size_t matches = 0, compared = 0;
+    double worst = 0, total = 0;
+    for (std::size_t i = 0; i < ref.tops.size(); ++i) {
+        const auto top = std::max_element(logits.begin(), logits.end());
+        matches += top - logits.begin() == ref.greedy[n_prompt + i];
+        double sum = 0;
+        for (const float v : logits) sum += std::exp(static_cast<double>(v) - *top);
+        for (std::size_t k = 0; k < ref.tops[i].ids.size(); ++k) {
+            const double logprob = logits[ref.tops[i].ids[k]] - *top - std::log(sum);
+            const double difference = std::abs(logprob - ref.tops[i].logprobs[k]);
+            worst = std::max(worst, difference);
+            total += difference;
+            ++compared;
+        }
+        logits = decoder.forward(ref.greedy[n_prompt + i], static_cast<int>(n_prompt + i));
+    }
+    const double mean = total / static_cast<double>(compared);
+    std::printf("same token as llama.cpp at %zu of %zu steps; log probabilities differ by %.1e on "
+                "average, %.1e at most\n", matches, ref.tops.size(), mean, worst);
+    if (model.weights().layers[0].wq.type == WeightType::f32) {
+        CHECK(matches == ref.tops.size());
+        CHECK(worst < 0.01);
+    } else {
+        CHECK(matches * 100 >= ref.tops.size() * 95);
+        CHECK(mean < 0.1);
+    }
+}
+
 // Runs the real generation loop.
 void test_generate(const Model& model, const Tokenizer& tokenizer, const Reference& ref) {
-    const std::vector<int> prompt = with_bos(tokenizer.encode(ref.prompt));
-    const std::vector<int> expected(ref.greedy.begin() + static_cast<std::ptrdiff_t>(prompt.size()) - 1,
-                                    ref.greedy.end());
+    const std::vector<int> prompt = tokenizer.encode_prompt(ref.prompt);
+    const std::vector<int> all = with_bos(tokenizer, ref.greedy);
+    const std::vector<int> expected(all.begin() + static_cast<std::ptrdiff_t>(prompt.size()), all.end());
+    const int stop[] = {tokenizer.bos(), tokenizer.eos()};
     Sampler greedy({0.0f, 1.0f, 0});
     ThreadPool pool(4);
     Decoder decoder(model, pool);
     std::vector<int> streamed;
     const std::vector<int> tokens =
-        generate(decoder, prompt, static_cast<int>(expected.size()), greedy,
+        generate(decoder, prompt, static_cast<int>(expected.size()), greedy, stop,
                  [&](int token) { streamed.push_back(token); });
     CHECK(tokens == expected);
     CHECK(streamed == expected);
-    CHECK(generate(decoder, prompt, 0, greedy).empty());
+    CHECK(generate(decoder, prompt, 0, greedy, stop).empty());
 
     // A context of 20 stops early: 20 tokens fit, and the last predicts one more.
     Decoder small(model, pool, 20);
-    CHECK(generate(small, prompt, 200, greedy) ==
+    CHECK(generate(small, prompt, 200, greedy, stop) ==
           std::vector<int>(expected.begin(), expected.begin() + (21 - static_cast<int>(prompt.size()))));
 
     bool rejected = false;
     try {
-        generate(small, std::vector<int>(21, prompt[1]), 1, greedy);
+        generate(small, std::vector<int>(21, prompt[1]), 1, greedy, stop);
     } catch (const std::invalid_argument&) {
         rejected = true;
     }
@@ -171,7 +231,8 @@ void test_perplexity(const Model& model, const Tokenizer& tokenizer, const Refer
     const double expected = std::exp(expected_nll / static_cast<double>(n));
     ThreadPool pool(4);
     const double actual =
-        perplexity(model, pool, std::span(tokens).subspan(begin_token, end_token - begin_token));
+        perplexity(model, pool, std::span(tokens).subspan(begin_token, end_token - begin_token),
+                   tokenizer.bos());
     std::printf("chunks %zu to %zu: perplexity %.6f, expected %.6f\n", first, end - 1, actual,
                 expected);
     CHECK(std::abs(actual / expected - 1) < 1e-4);
@@ -219,7 +280,7 @@ void test_quantized(const Model& model, const Tokenizer& tokenizer, const Refere
     // Whole model, on real text: the same top token as the scalar code. The logits
     // can differ by several percent (see test_decoder.cpp).
     ThreadPool pool(4);
-    std::vector<int> tokens = with_bos(ref.greedy);
+    std::vector<int> tokens = with_bos(tokenizer, ref.greedy);
     tokens.resize(64);
     const std::vector<float> expected = forward(quantized, tokens);
     const std::size_t vocab = model.config().vocab_size;
@@ -236,8 +297,8 @@ void test_quantized(const Model& model, const Tokenizer& tokenizer, const Refere
 
     const std::vector<int> text = tokenizer.encode(ref.encodings.back().text);
     const std::span<const int> part = std::span(text).first(4 * kPerplexityChunk);
-    const double before = perplexity(model, pool, part);
-    const double after = perplexity(quantized, pool, part);
+    const double before = perplexity(model, pool, part, tokenizer.bos());
+    const double after = perplexity(quantized, pool, part, tokenizer.bos());
     std::printf("%s perplexity on 4 chunks: %.4f, fp32 %.4f (%+.2f%%)\n", type_name(type), after,
                 before, 100 * (after / before - 1));
     CHECK(after / before < (type == WeightType::q8_0 ? 1.01 : 1.25));
@@ -246,7 +307,7 @@ void test_quantized(const Model& model, const Tokenizer& tokenizer, const Refere
 
 int main(int argc, char** argv) {
     if (argc != 5 && argc != 7) {
-        std::fputs("usage: test_text tokenizer|greedy|generate|q8_0|q4_0 model.bin tokenizer.bin reference\n"
+        std::fputs("usage: test_text tokenizer|greedy|generate|top|q8_0|q4_0 model.bin tokenizer.bin reference\n"
                    "       test_text perplexity model.bin tokenizer.bin reference first count\n",
                    stderr);
         return 2;
@@ -260,7 +321,8 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argv[1];
         const Model model = Model::load(argv[2]);
-        const Tokenizer tokenizer = Tokenizer::load(argv[3], model.config().vocab_size);
+        const std::unique_ptr<Tokenizer> loaded = load_tokenizer(argv[3], model.config().vocab_size);
+        const Tokenizer& tokenizer = *loaded;
         const Reference ref = read_reference(argv[4]);
         if (mode == "tokenizer") {
             test_tokenizer(tokenizer, ref);
@@ -268,6 +330,8 @@ int main(int argc, char** argv) {
             test_greedy(model, tokenizer, ref);
         } else if (mode == "generate") {
             test_generate(model, tokenizer, ref);
+        } else if (mode == "top") {
+            test_top(model, tokenizer, ref);
         } else if (mode == "q8_0") {
             test_quantized(model, tokenizer, ref, WeightType::q8_0);
         } else if (mode == "q4_0") {
