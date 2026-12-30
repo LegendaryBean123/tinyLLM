@@ -121,3 +121,7 @@ Tests that need a downloaded or generated file are skipped if it is missing. The
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) for the GGUF and quantization formats, and as a reference
 - [SmolLM2](https://huggingface.co/HuggingFaceTB/SmolLM2-135M) by Hugging Face, and the [TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) dataset
 - Built with Claude Code as an AI coding assistant
+
+## License
+
+[MIT](LICENSE). The files in [tools/llama2c](tools/llama2c) are by Andrej Karpathy, under [their own MIT license](tools/llama2c/LICENSE).

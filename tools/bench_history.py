@@ -78,7 +78,7 @@ def draw(rows, note):
 
 def main():
     check_speed("before")
-    m4, m5 = build("m4", "299db4b"), build("m5", "3d7b09d")
+    m4, m5 = build("m4", "2e4e7e3"), build("m5", "ca74fbc")
     fp32, q8, q4 = "stories110M.bin", "stories110M-q8_0.bin", "stories110M-q4_0.bin"
     versions = {
         "Scalar, 1 thread (M4)": (m4, fp32),
